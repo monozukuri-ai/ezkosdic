@@ -1,0 +1,34 @@
+[package]
+name = "ezkosdic"
+version = "0.1.0-alpha.1"
+edition = "2021"
+rust-version = "1.88"
+description = "Read KOSDIC construction drawings from KOS and STEP Part 21"
+repository = "https://github.com/monozukuri-ai/ezkosdic"
+publish = false
+include = [
+    "/Cargo.toml", "/Cargo.lock", "/pyproject.toml", "/README.md",
+    "/src/**/*.rs", "/src/ezkosdic/*.py", "/src/ezkosdic/*.pyi", "/src/ezkosdic/py.typed",
+    "/tests/*.py", "/tests/*.rs", "/scripts/*.py", "/examples/plate.stp", "/examples/layout.stp",
+    "/examples/layout.svg",
+]
+readme = "README.md"
+
+[lib]
+name = "ezkosdic"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3", "dep:pythonize"]
+
+[dependencies]
+cab = "=0.6.0"
+encoding_rs = "0.8"
+hex = "0.4"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
+serde = { version = "1", features = ["derive"] }
+stepq = { version = "=0.6.0", default-features = false }
+thiserror = "2"
+pyo3 = { version = "0.29", features = ["abi3-py310"], optional = true }
+pythonize = { version = "0.29", optional = true }
+clipper2-rust = "=1.2.0"

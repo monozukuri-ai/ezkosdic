@@ -1,0 +1,509 @@
+"""Optional CAD 2D IR and DXF output. No global format registration."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import defaultdict
+from dataclasses import asdict, dataclass, replace
+from pathlib import PureWindowsPath
+from typing import Any, Literal
+
+from ._ir_geometry import UnsupportedGeometry, geometry_fields
+from .document import Diagnostic, Document
+from .drawing import Drawing, Placement, Source, Style, Text
+
+IR_VERSION = "0.3.0"
+_COLORS: dict[str, int | str] = {
+    "red": 1,
+    "yellow": 2,
+    "green": 3,
+    "cyan": 4,
+    "blue": 5,
+    "magenta": 6,
+    "white": 7,
+    "black": "#000000",
+    "bylayer": 256,
+    "byblock": 0,
+}
+_INVALID_NAME = re.compile(r'[<>/\\":;?*|=,\x00-\x1f]')
+
+
+@dataclass(frozen=True)
+class Statistics:
+    """Counts of placed primitives before optional block deduplication."""
+
+    converted: int
+    approximated: int
+    skipped: int
+    hidden: int
+    clipped: int = 0
+    outside: int = 0
+
+
+@dataclass(frozen=True)
+class IRResult:
+    document: dict[str, Any]
+    diagnostics: tuple[Diagnostic, ...]
+    statistics: Statistics
+
+    def to_dxf(self, *, native_annotations: bool = False) -> DXFResult:
+        """Write exactly this IR document using the optional CAD 2D IR writer."""
+        if self.document.get("layouts") or (
+            native_annotations
+            and self.document.get("source", {}).get("metadata", {}).get("callouts")
+        ):
+            from ._layout_dxf import write_layouts
+
+            return write_layouts(self, native_annotations=native_annotations)
+        ir = _cad2d_ir()
+        out = ir.convert_ir_to_dxf_text(self.document, validate=True, entity_map=False)
+        text = _full_ellipse_turns(out.dxf_text)
+        data = ir.dxf_text_to_bytes(text, out.encoding)
+        return DXFResult(data, self.diagnostics, self.statistics, tuple(out.warnings))
+
+
+@dataclass(frozen=True)
+class DXFResult:
+    data: bytes
+    diagnostics: tuple[Diagnostic, ...]
+    statistics: Statistics
+    warnings: tuple[str, ...]
+
+
+def _full_ellipse_turns(text: str) -> str:
+    # The writer uses 12 significant digits. Rounding 2*pi upwards makes
+    # readers that wrap angles modulo 2*pi collapse a full ellipse on INSERT
+    # expansion. Restore the exact endpoint only for full ELLIPSE records.
+    if "AcDbEllipse" not in text:
+        return text
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(newline)
+    ellipse = full = False
+    for i in range(0, len(lines) - 1, 2):
+        code, value = lines[i].strip(), lines[i + 1]
+        if code == "0":
+            ellipse, full = value == "ELLIPSE", False
+        elif ellipse and code == "41":
+            full = float(value) == 0
+        elif (
+            ellipse
+            and code == "42"
+            and full
+            and math.tau < float(value) < math.tau + 1e-11
+        ):
+            lines[i + 1] = str(math.tau)
+    return newline.join(lines)
+
+
+def _cad2d_ir() -> Any:
+    try:
+        import cad2d_ir
+    except ImportError as exc:
+        raise ImportError(
+            "Install ezkosdic[dxf] for DXF output or IR validation"
+        ) from exc
+    return cad2d_ir
+
+
+def _name(raw: str, fallback: str) -> str:
+    return _INVALID_NAME.sub("_", raw).strip()[:200] or fallback
+
+
+def _source(source: Source, kind: str, local: bool) -> dict[str, Any]:
+    meta = {
+        "format": "kosdic",
+        "model_id": source.model_id,
+        "item_id": source.item_id,
+        "target_id": source.target_id,
+        "style_ids": list(source.style_ids),
+    }
+    if source.callout_id is not None:
+        meta.update(callout_id=source.callout_id, role=source.role)
+        if not local or source.parent_placement is None:
+            meta["callout_order"] = source.callout_order
+    if not local or source.parent_placement is None:
+        meta.update(
+            sheet_id=source.sheet_id,
+            view_id=source.view_id,
+            view_index=source.view_index,
+            placement_path=list(source.placement_path),
+        )
+    # IR 0.3 does not list KOSDIC in its source format enumeration.
+    return {
+        "format": "unknown",
+        "id": str(source.entity_id),
+        "kind": kind,
+        "metadata": meta,
+    }
+
+
+def _has_shear(placement: Placement) -> bool:
+    a, b, c, d, _, _ = placement.local
+    return abs(a * c + b * d) > 1e-12 * math.hypot(a, b) * math.hypot(c, d)
+
+
+def _insert(placement: Placement, block: str) -> dict[str, Any]:
+    a, b, c, d, x, y = placement.local
+    sx = math.hypot(a, b)
+    if sx == 0:
+        raise ValueError("Singular symbol insertion")
+    sy = (a * d - b * c) / sx
+    if not math.isfinite(sy) or sy == 0:
+        raise ValueError("Invalid placement scale")
+    return {
+        "kind": "INSERT",
+        "block": block,
+        "insert": [x, y],
+        "rotation": math.degrees(math.atan2(b, a)),
+        "scale": [sx, sy],
+        "transform": list(placement.local),
+    }
+
+
+class _Exporter:
+    def __init__(self, drawing: Drawing, blocks: bool):
+        self.drawing = drawing
+        self.blocks = blocks
+        self.issues = list(drawing.diagnostics)
+        self.approximated = self.converted = 0
+        self.skipped = drawing.skipped_count
+        self.tables: dict[str, dict[str, Any]] = {
+            "layers": {},
+            "linetypes": {},
+            "text_styles": {},
+            "blocks": {},
+        }
+        self.layer_names: dict[str, str] = {}
+        self.models = {m.id: m for m in drawing.definitions}
+        self.buckets: dict[int | None, list[tuple[int, dict[str, Any]]]] = defaultdict(
+            list
+        )
+        for layer in drawing.layers:
+            fields = self.style(layer.style)
+            fields.update(
+                visible=layer.visible,
+                metadata={
+                    "kosdic": {
+                        "id": layer.id,
+                        "name": layer.name,
+                        "frozen_in": list(layer.frozen_in),
+                        "blocked": layer.blocked,
+                    }
+                },
+            )
+            self.tables["layers"][self.layer_name(layer.name)] = fields
+
+    def layer_name(self, raw: str) -> str:
+        if raw not in self.layer_names:
+            candidate = _name(raw, "0")
+            taken = {s.casefold() for s in self.layer_names.values()}
+            base = candidate
+            i = 1
+            while candidate.casefold() in taken:
+                candidate = f"{base}_{i}"
+                i += 1
+            if candidate != raw:
+                self.issues.append(
+                    Diagnostic(
+                        "renamed-layer", f"Layer {raw!r} exported as {candidate!r}"
+                    )
+                )
+            self.layer_names[raw] = candidate
+        return self.layer_names[raw]
+
+    def style(self, s: Style) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        if s.color:
+            color = _COLORS.get(s.color.lower(), s.color)
+            if isinstance(color, int) or re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                result["color"] = color
+        if s.line_width is not None and s.line_width >= 0:
+            result["lineweight_mm"] = s.line_width
+        if s.line_type:
+            name = _name(s.line_type, "CONTINUOUS")
+            if name.upper() in ("CONTINUOUS", "BYLAYER", "BYBLOCK"):
+                name = name.upper()
+            elif name not in self.tables["linetypes"]:
+                self.tables["linetypes"][name] = {"pattern_mm": list(s.dashes)}
+            result["linetype"] = name
+        return result
+
+    def add(
+        self, fields: dict[str, Any], source: Source, kind: str, style: Style
+    ) -> None:
+        name = self.layer_name(source.layer)
+        self.tables["layers"].setdefault(name, {})
+        fields.update(self.style(style))
+        fields.update(
+            layer=name,
+            source=_source(source, kind, self.blocks),
+            visible=source.visible,
+        )
+        key = source.parent_placement if self.blocks else None
+        self.buckets[key].append((source.order, fields))
+
+    def text_style(self, text: Text) -> str:
+        styles = self.tables["text_styles"]
+        base = _name(text.style_name or "KOSDIC", "KOSDIC")
+        font = PureWindowsPath(text.font).name if text.font else ""
+        details = {"font": font} if font else {}
+        name, idx = base, 1
+        while name in styles and styles[name] != details:
+            name, idx = f"{base}_{idx}", idx + 1
+        styles[name] = details
+        return name
+
+    def items(self) -> None:
+        for item in self.drawing.entities:
+            notes: set[str] = set()
+            if item.source.approximation:
+                notes.add(item.source.approximation)
+            try:
+                fields = geometry_fields(item.geometry, notes)
+            except UnsupportedGeometry as exc:
+                self.issues.append(
+                    Diagnostic("export-skipped", str(exc), item.entity_id)
+                )
+                self.skipped += 1
+                continue
+            if isinstance(item.geometry, Text):
+                text = item.geometry
+                fields["style"] = self.text_style(text)
+                fields["metadata"] = {
+                    "kosdic": {
+                        "name": text.name,
+                        "spacing": text.spacing,
+                        "path": text.path,
+                        "mirrored": text.mirrored,
+                    }
+                }
+            if notes:
+                fields["approximation"] = {
+                    "method": "other",
+                    "source_kind": item.kind,
+                    "metadata": {"reasons": sorted(notes)},
+                }
+                self.issues.append(
+                    Diagnostic(
+                        "export-approximation", ". ".join(sorted(notes)), item.entity_id
+                    )
+                )
+                self.approximated += 1
+            else:
+                self.converted += 1
+            self.add(fields, item.source, item.kind, item.style)
+
+    def ordered(self, bucket: int | None) -> list[dict[str, Any]]:
+        rows = sorted(self.buckets.pop(bucket, ()), key=lambda r: r[0])
+        return [dict(id=f"e{idx}", **row) for idx, (_, row) in enumerate(rows, 1)]
+
+    def place(self) -> None:
+        # Children are visited before parents when unwinding the placement
+        # stream. Reuse a definition only for an identical resolved style
+        # and geometry, so differently inherited colours survive.
+        definitions = self.tables["blocks"]
+        variants: dict[int, list[str]] = defaultdict(list)
+        for index in reversed(range(len(self.drawing.placements))):
+            placement = self.drawing.placements[index]
+            model = self.models[placement.definition_id]
+            items = self.ordered(index)
+            if not items:
+                continue
+            candidates = variants[model.id]
+            block = next(
+                (b for b in candidates if definitions[b]["entities"] == items), None
+            )
+            if block is None:
+                block = (
+                    f"K{model.id}_{_name(model.name, 'Model')}_{len(candidates) + 1}"
+                )
+                candidates.append(block)
+                definitions[block] = {
+                    "base_point": [0.0, 0.0],
+                    "entities": items,
+                    "metadata": {"kosdic": {"id": model.id, "name": model.name}},
+                }
+            self.add(
+                _insert(placement, block),
+                placement.source,
+                "mapped_item",
+                placement.style,
+            )
+
+    def run(self, *, layout: bool = False) -> IRResult:
+        drawing = self.drawing
+        paper = drawing.space == "paper"
+        if not layout and (
+            len(drawing.sheets) > 1 or (not paper and len(drawing.views) > 1)
+        ):
+            raise ValueError("Select one drawing sheet and view before exporting")
+        if (
+            not (paper or layout)
+            and drawing.views
+            and any(item.source.view_index is None for item in drawing.entities)
+        ):
+            raise ValueError(
+                "Mixed model and paper spaces. Select the model view explicitly"
+            )
+        roots = {view.model_id for view in drawing.views}
+        if not roots:
+            roots = {
+                e.source.model_id
+                for group in (drawing.entities, drawing.placements)
+                for e in group
+                if not e.source.placement_path and e.source.model_id is not None
+            }
+        units = {self.models[i].unit for i in roots if i in self.models}
+        if paper:
+            units = {s.unit for s in drawing.sheets}
+        if len(units) > 1:
+            raise ValueError("Cannot combine models with different length units")
+        unit = next(iter(units), None)
+        header: dict[str, Any] = {
+            "units": unit or "unknown",
+            "angle_unit": "deg",
+            "coord_space": "world",
+        }
+        if unit in ("um", "km"):
+            header.update(
+                units="custom", unit_scale_to_mm={"km": 1e6, "um": 1e-3}[unit]
+            )
+        info = drawing.info
+        source: dict[str, Any] = {
+            "format": "unknown",
+            "metadata": {"format": "kosdic", "container": info.container},
+        }
+        if paper:
+            source["metadata"].update(
+                space="paper",
+                sheets=[asdict(s) for s in drawing.sheets],
+                views=[_view_meta(v) for v in drawing.views],
+            )
+        if drawing.callouts:
+            source["metadata"]["callouts"] = [asdict(c) for c in drawing.callouts]
+        if info.version:
+            source["version"] = info.version
+        if info.name:
+            source["name"] = info.name
+        self.items()
+        if self.blocks:
+            self.place()
+        document = {
+            "format": "cad2d-ir",
+            "version": IR_VERSION,
+            "source": source,
+            "header": header,
+            "tables": self.tables,
+            "entities": self.ordered(None),
+        }
+        return IRResult(
+            document,
+            tuple(self.issues),
+            Statistics(
+                self.converted,
+                self.approximated,
+                self.skipped,
+                drawing.hidden_count,
+                drawing.clipped_count,
+                drawing.outside_count,
+            ),
+        )
+
+
+def _view_meta(view: Any) -> dict[str, Any]:
+    row = asdict(view)
+    row.pop("aperture", None)
+    # dataclasses.asdict omits the ClassVar identifying each geometry.
+    for raw, segment in zip(row["boundary"], view.boundary):
+        raw["geometry"]["kind"] = segment.geometry.kind
+    return row
+
+
+def export_ir(
+    doc: Document,
+    *,
+    sheet_id: int | None = None,
+    view_id: int | None = None,
+    preserve_blocks: bool = True,
+    space: Literal["model", "paper", "layout"] = "model",
+    clip: bool = True,
+    clip_tolerance: float | None = None,
+    validate: bool = True,
+) -> IRResult:
+    """Export a model selection, flattened sheet or native paper layouts."""
+    if space == "paper":
+        drawing = doc.to_paper(
+            sheet_id=sheet_id, view_id=view_id, clip=clip, clip_tolerance=clip_tolerance
+        )
+        result = _Exporter(drawing, False).run()
+    elif space in ("model", "layout"):
+        layout = space == "layout"
+        data = doc._native.drawing(
+            sheet_id,
+            view_id,
+            False,
+            preserve_blocks,
+            layout=layout,
+            clip=clip,
+            clip_tolerance=clip_tolerance,
+        )
+        drawing = Drawing._from_native(data, doc.info)
+        if preserve_blocks and any(_has_shear(p) for p in drawing.placements):
+            # A DXF INSERT cannot express shear.
+            affected = next(p.id for p in drawing.placements if _has_shear(p))
+            data = doc._native.drawing(
+                sheet_id,
+                view_id,
+                False,
+                False,
+                layout=layout,
+                clip=clip,
+                clip_tolerance=clip_tolerance,
+            )
+            drawing = Drawing._from_native(data, doc.info)
+            issue = Diagnostic(
+                "flattened-blocks",
+                "Flattened the selection because a placement requires shear",
+                affected,
+            )
+            drawing = replace(drawing, diagnostics=(*drawing.diagnostics, issue))
+            preserve_blocks = False
+        if layout:
+            from ._layouts import build_layouts
+
+            result = build_layouts(
+                doc, drawing, sheet_id, view_id, preserve_blocks, clip, clip_tolerance
+            )
+        else:
+            result = _Exporter(drawing, preserve_blocks).run()
+    else:
+        raise ValueError("space must be 'model', 'paper' or 'layout'")
+    if validate:
+        _cad2d_ir().validate_ir(result.document)
+    return result
+
+
+def export_dxf(
+    doc: Document,
+    *,
+    sheet_id: int | None = None,
+    view_id: int | None = None,
+    preserve_blocks: bool = True,
+    space: Literal["model", "paper", "layout"] = "model",
+    clip: bool = True,
+    clip_tolerance: float | None = None,
+    native_annotations: bool = False,
+) -> DXFResult:
+    """Encode a validated drawing using the optional CAD 2D IR writer."""
+    result = export_ir(
+        doc,
+        sheet_id=sheet_id,
+        view_id=view_id,
+        preserve_blocks=preserve_blocks,
+        validate=False,
+        space=space,
+        clip=clip,
+        clip_tolerance=clip_tolerance,
+    )
+    return result.to_dxf(native_annotations=native_annotations)
