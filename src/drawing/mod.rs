@@ -6,6 +6,7 @@
 mod annotations;
 mod clip;
 mod curves;
+mod fill;
 mod math;
 mod paper;
 mod scene;
@@ -27,6 +28,18 @@ pub enum Space {
     Paper,
 }
 
+/// Representation of numbered polyline widths on a flattened sheet.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokeMode {
+    /// Trim the centreline and interpolate widths at the new endpoints.
+    #[default]
+    Centerline,
+    /// Retain the complete pen behind a spatial filter where necessary.
+    Mask,
+    /// Convert solid wide strokes to filled, clipped paper contours.
+    Outline,
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct DrawingOptions {
     /// Paper space applies the sheet origin and each camera placement.
@@ -38,6 +51,7 @@ pub struct DrawingOptions {
     pub layout: bool,
     /// Optional maximum sagitta in paper units for curved clipping paths.
     pub clip_tolerance: Option<f64>,
+    pub stroke_mode: StrokeMode,
     pub sheet_id: Option<u64>,
     pub view_id: Option<u64>,
     pub include_hidden: bool,
@@ -59,7 +73,7 @@ pub struct Drawing {
     pub entities: Vec<Item>,
     pub callouts: Vec<Callout>,
     pub diagnostics: Vec<Diagnostic>,
-    /// Redundant closing segment references suppressed in placed geometry.
+    /// Redundant closing segments and overlapping fill boundaries suppressed in placed geometry.
     pub normalized_closures: usize,
     pub hidden_count: usize,
     pub skipped_count: usize,
@@ -138,9 +152,23 @@ pub struct Source {
     pub layer: String,
     pub visible: bool,
     pub style_ids: Vec<u64>,
+    /// Ordered (start, end) widths in source units, before insertion or
+    /// camera scaling. A clipped edge interpolates both of its new ends.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub segment_widths: Vec<[f64; 2]>,
     pub callout_id: Option<u64>,
     pub callout_order: Option<usize>,
     pub role: Option<&'static str>,
+    /// The closed terminator hides any linework drawn behind it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blanked: bool,
+    /// Visible aperture for a partially clipped label in sheet coordinates.
+    /// Each polygon is an exterior ring without a repeated closing vertex.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub text_clip: Vec<Vec<Point>>,
+    /// As for text_clip, the visible aperture of a wide polyline.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stroke_clip: Vec<Vec<Point>>,
     pub approximation: Option<&'static str>,
 }
 
@@ -238,6 +266,11 @@ impl Budget {
 
 impl Document {
     pub fn to_drawing(&self, options: DrawingOptions) -> Result<Drawing> {
+        if options.stroke_mode == StrokeMode::Outline && options.space != Space::Paper {
+            return Err(crate::Error::Data(
+                "Stroke outlines require paper space".into(),
+            ));
+        }
         if options.local_coordinates && options.space == Space::Paper {
             return Err(crate::Error::Data(
                 "Block-local coordinates cannot be used in paper space".into(),
@@ -251,6 +284,24 @@ impl Document {
                 "clip_tolerance must be positive and finite".into(),
             ));
         }
-        scene::build(self, options)
+        scene::build(self, options, false)
+    }
+
+    /// Resolve the labels displayed by KOSDIC Viewer 1.3.001. The renderer
+    /// applies the camera masks to the resulting uncut paper geometry.
+    /// Use `to_drawing` for attribute values used in CAD export.
+    pub fn to_viewer_drawing(
+        &self,
+        sheet_id: Option<u64>,
+        view_id: Option<u64>,
+    ) -> Result<Drawing> {
+        let options = DrawingOptions {
+            sheet_id,
+            view_id,
+            space: Space::Paper,
+            no_clip: true,
+            ..DrawingOptions::default()
+        };
+        scene::build(self, options, true)
     }
 }

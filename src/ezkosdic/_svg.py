@@ -5,13 +5,19 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from itertools import groupby, pairwise
 from xml.etree.ElementTree import Element, SubElement, tostring
 
+from ._fonts import ViewerFont
 from ._ir_geometry import _ellipse, _sample_spline
+from ._outline import OutlineFont
+from ._preview import preview_box, preview_triangles
 from ._shx import ShxFonts
-from ._svg_common import _n, _safe
+from ._svg_common import _n, _safe, _xy
 from ._svg_text import Lettering, draw_text
+from ._svg_viewer import ViewerVisibility, ViewerWindow, hatch_bounds
+from ._svg_width import width_parts
 from .drawing import (
     XY,
     Arc,
@@ -30,19 +36,6 @@ from .drawing import (
 )
 
 _MM = {"mm": 1.0, "cm": 10.0, "m": 1e3, "km": 1e6, "um": 1e-3}
-
-
-def _xy(p: XY) -> str:
-    return f"{_n(p[0])} {_n(p[1])}"
-
-
-def _color(name: str | None) -> str:
-    if name and re.fullmatch(
-        r"#[0-9a-fA-F]{6}|black|red|yellow|green|cyan|blue|magenta", name, re.IGNORECASE
-    ):
-        return name.lower()
-    # KOSDIC white is the adaptive foreground on a white drawing sheet.
-    return "#111111"
 
 
 def _path(curve: Curve, move: bool = True) -> str:
@@ -108,12 +101,19 @@ def _loop(segments: tuple[Segment, ...]) -> str:
     return "".join(_path(s.geometry, i == 0) for i, s in enumerate(segments)) + "Z"
 
 
-def _dashes(values: tuple[float, ...], width: float) -> dict[str, str]:
+def _dashes(
+    values: tuple[float, ...], width: float, *, geometric: bool = False
+) -> dict[str, str]:
     if len(values) < 2:
         return {}
     attrs = {"stroke-dasharray": " ".join(_n(abs(v) or width) for v in values)}
-    # Dot patterns can use a tiny positive length to represent a point.
-    if any(0 < v < width * 0.05 for v in values[::2]):
+    # A dot can be a tiny positive length. With a geometric pen compare
+    # with the gap as well, as in outline::spans. A sheet hairline keeps
+    # round ends on subpixel marks so they survive rasterisation.
+    if any(
+        0 < on < width * 0.05 and (not geometric or on < -off * 0.05)
+        for on, off in zip(values[::2], values[1::2])
+    ):
         attrs["stroke-linecap"] = "round"
     return attrs
 
@@ -154,6 +154,43 @@ def _dotted_line(g: Line, dash: float, gap: float) -> str | None:
     return f"M{at(first)}L{at(length - first + gap / 2)}"
 
 
+def _preview_dots(g: Arc | Polyline, period: float) -> dict[str, str]:
+    """KOSCAD centres a run of dots, drawing a short curve continuously."""
+    if isinstance(g, Arc):
+        length = abs(g.sweep) * g.radius
+    else:
+        length = sum(math.dist(p, q) for p, q in pairwise(g.points))
+    if length < period:
+        return {}
+    return {
+        "stroke-dasharray": f"0 {_n(period)}",
+        "stroke-dashoffset": _n(-(length % period) / 2),
+        "stroke-linecap": "round",
+    }
+
+
+def _preview_chain(
+    g: Line, dashes: tuple[float, ...], attrs: dict[str, str]
+) -> dict[str, str]:
+    """Fit the long end strokes of a chain line around its shorter dashes."""
+    period = sum(map(abs, dashes))
+    length = math.dist(g.start, g.end)
+    if length < period:
+        return {}
+    dash = dashes[0]
+    remainder = length % period
+    if remainder <= dash:
+        attrs["stroke-dashoffset"] = _n((dash - remainder) / 2)
+    elif length / period <= 64:
+        # The end dash is longer than the nominal one. A dash offset alone
+        # would introduce unwanted gaps at both ends of the segment.
+        end = _n((dash + remainder) / 2)
+        pattern = attrs["stroke-dasharray"].split()
+        middle = pattern[1:] + pattern * (math.floor(length / period) - 1)
+        attrs["stroke-dasharray"] = " ".join((end, *middle, end, "0"))
+    return attrs
+
+
 def _symbol_scales(drawing: Drawing) -> list[float]:
     """Accumulate symbol scales independently of sheet and camera zoom."""
     scales: list[float] = []
@@ -168,75 +205,67 @@ def _symbol_scales(drawing: Drawing) -> list[float]:
     return scales
 
 
-def _pattern(defs: Element, line: HatchLine, name: str, width: float) -> None:
-    c, s = math.cos(line.angle), math.sin(line.angle)
-    dx, dy = line.offset
-    x, y = line.base
-    pitch = abs(c * dy - s * dx)
-    if pitch == 0:
-        return
-    # Keep both pattern axes in drawing units so round dot caps keep their size.
-    matrix = (c, s, dx / pitch, dy / pitch, x - dx / 2, y - dy / 2)
-    period = sum(abs(v) or width for v in line.dashes) or pitch
-    pattern = SubElement(
-        defs,
-        "pattern",
-        id=name,
-        patternUnits="userSpaceOnUse",
-        patternTransform="matrix(" + " ".join(map(_n, matrix)) + ")",
-        width=_n(period),
-        height=_n(pitch),
-    )
-    SubElement(
-        pattern,
-        "path",
-        {
-            "stroke-width": _n(line.width or width),
-            **_dashes(line.dashes, width),
-        },
-        d=f"M0 {_n(pitch / 2)}H{_n(period)}",
-        stroke=_color(line.color),
-    )
+@dataclass(frozen=True)
+class _Canvas:
+    drawing: Drawing
+    defs: Element
+    base_width: float
+    lettering: Lettering
+    grid: ViewerWindow | None
+    screen: bool
+    triangles: dict[int, tuple[XY, ...]]
 
+    def _color(self, name: str | None) -> str:
+        if self.grid and name and name.lower() == "green":
+            return "#00ff00"
+        if name and re.fullmatch(
+            r"#[0-9a-fA-F]{6}|black|red|yellow|green|cyan|blue|magenta",
+            name,
+            re.IGNORECASE,
+        ):
+            return name.lower()
+        # KOSDIC white is the adaptive foreground on a white drawing sheet.
+        return "white" if self.screen else ("black" if self.grid else "#111111")
 
-def _draw(
-    group: Element,
-    item: DrawingEntity,
-    defs: Element,
-    base_width: float,
-    index: int,
-    symbol_scale: float,
-    lettering: Lettering,
-) -> None:
-    s = item.style
-    g = item.geometry
-    color = _color(s.color)
-    width = base_width
-    if s.line_width is not None and s.line_width > 0:
-        width = s.line_width
-        if "LINE_THICKNESS" not in s.by_layer:
-            width *= symbol_scale
-    attrs = {"data-entity": str(item.entity_id), "data-layer": _safe(item.source.layer)}
-    if item.source.callout_id is not None:
-        attrs.update(
-            {
-                "data-callout": str(item.source.callout_id),
-                "data-role": item.source.role or "",
-            }
+    def _pattern(self, line: HatchLine, name: str, width: float) -> None:
+        c, s = math.cos(line.angle), math.sin(line.angle)
+        dx, dy = line.offset
+        x, y = line.base
+        pitch = abs(c * dy - s * dx)
+        if pitch == 0:
+            return
+        # Keep both pattern axes in drawing units so round dot caps keep their size.
+        matrix = (c, s, dx / pitch, dy / pitch, x - dx / 2, y - dy / 2)
+        period = sum(abs(v) or width for v in line.dashes) or pitch
+        pattern = SubElement(
+            self.defs,
+            "pattern",
+            id=name,
+            patternUnits="userSpaceOnUse",
+            patternTransform="matrix(" + " ".join(map(_n, matrix)) + ")",
+            width=_n(period),
+            height=_n(pitch),
         )
-    if isinstance(g, Text):
-        draw_text(SubElement(group, "g", attrs), g, color, lettering)
-    elif isinstance(g, Point):
         SubElement(
-            group,
-            "circle",
-            attrs,
-            cx=_n(g.position[0]),
-            cy=_n(g.position[1]),
-            r=_n(width / 2),
-            fill=color,
+            pattern,
+            "path",
+            {
+                "stroke-width": _n(width if self.screen else line.width or width),
+                **_dashes(line.dashes, width),
+            },
+            d=f"M0 {_n(pitch / 2)}H{_n(period)}",
+            stroke=self._color(line.color),
         )
-    elif isinstance(g, Fill):
+
+    def _fill(
+        self,
+        group: Element,
+        g: Fill,
+        attrs: dict[str, str],
+        index: int,
+        color: str,
+        width: float,
+    ) -> None:
         if not g.closed or (not g.solid and not g.pattern_lines):
             for loop in g.loops:
                 for part in loop:
@@ -250,27 +279,159 @@ def _draw(
                         **{"stroke-width": _n(width)},
                     )
             return
-        path = "".join(_loop(loop) for loop in g.loops)
+        if triangle := self.triangles.get(index):
+            path = "M" + "L".join(map(_xy, triangle)) + "Z"
+            attrs["data-preview-repair"] = "retraced-triangle"
+            attrs["shape-rendering"] = "crispEdges"
+        else:
+            path = "".join(_loop(loop) for loop in g.loops)
         attrs["fill-rule"] = "evenodd"
         if g.solid:
             SubElement(group, "path", attrs, d=path, fill=color)
+        bounds = hatch_bounds(g) if self.grid and g.pattern_lines else None
+        mask = None
         for j, line in enumerate(g.pattern_lines):
+            if self.grid and (strokes := self.grid.hatch(line, bounds)) is not None:
+                if not strokes:
+                    continue
+                if mask is None:
+                    mask = f"hatch{index}"
+                    parent = SubElement(self.defs, "clipPath", id=mask)
+                    SubElement(parent, "path", {"clip-rule": "evenodd"}, d=path)
+                SubElement(
+                    group,
+                    "path",
+                    attrs,
+                    d=strokes,
+                    fill="none",
+                    stroke=self._color(line.color),
+                    **{
+                        "clip-path": f"url(#{mask})",
+                        "stroke-width": _n(1 / self.grid.zoom),
+                    },
+                )
+                continue
             name = f"pat{index}-{j}"
-            _pattern(defs, line, name, width)
+            self._pattern(line, name, width)
             SubElement(group, "path", attrs, d=path, fill=f"url(#{name})")
-    else:
-        blanked = item.source.approximation == "Blanked terminator drawn as an outline"
+
+    def draw(
+        self, group: Element, item: DrawingEntity, index: int, symbol_scale: float
+    ) -> None:
+        s = item.style
+        g = item.geometry
+        screen = self.screen
+        color = self._color(s.color)
+        width = self.base_width
+        if not screen and s.line_width is not None and s.line_width > 0:
+            width = s.line_width
+            if "LINE_THICKNESS" not in s.by_layer:
+                width *= symbol_scale
+        attrs = {
+            "data-entity": str(item.entity_id),
+            "data-layer": _safe(item.source.layer),
+        }
+        if item.source.callout_id is not None:
+            attrs.update(
+                {
+                    "data-callout": str(item.source.callout_id),
+                    "data-role": item.source.role or "",
+                }
+            )
+        if isinstance(g, Text):
+            draw_text(SubElement(group, "g", attrs), g, color, self.lettering)
+        elif isinstance(g, Point):
+            SubElement(
+                group,
+                "circle",
+                attrs,
+                cx=_n(g.position[0]),
+                cy=_n(g.position[1]),
+                r=_n(width / 2),
+                fill=color,
+            )
+        elif isinstance(g, Fill):
+            self._fill(group, g, attrs, index, color, width)
+        else:
+            dashes = s.dashes
+            if (
+                self.grid
+                and not screen
+                and sum(map(abs, dashes)) * self.grid.zoom < 0.25
+            ):
+                # A repeat far below one thumbnail pixel can disappear or
+                # alias to arbitrary gaps in different browser rasterizers.
+                dashes = ()
+            blanked = item.source.blanked
+            if any(pair != (0, 0) for pair in item.source.segment_widths):
+                parts = width_parts(self.drawing, item, g, dashed=bool(dashes))
+                for j, part in enumerate(parts):
+                    detail = attrs.copy()
+                    if part.contour:
+                        if not dashes:
+                            SubElement(
+                                group, "path", detail, d=part.contour, fill=color
+                            )
+                            continue
+                        # Stroke the widest pen through the exact contour.
+                        # Path count stays independent of the dash count.
+                        name = f"width{index}-{j}"
+                        mask = SubElement(
+                            self.defs,
+                            "clipPath",
+                            id=name,
+                            clipPathUnits="userSpaceOnUse",
+                        )
+                        SubElement(mask, "path", d=part.contour)
+                        detail["clip-path"] = f"url(#{name})"
+                        if part.transform:
+                            detail["transform"] = (
+                                "matrix(" + " ".join(map(_n, part.transform)) + ")"
+                            )
+                    pen = part.width or self.base_width
+                    if not part.width and not dashes:
+                        detail["vector-effect"] = "non-scaling-stroke"
+                        pen = 1.0
+                    elif screen:
+                        pen = max(pen, self.base_width)
+                    self._stroke(
+                        group,
+                        part.curve,
+                        detail,
+                        color,
+                        pen,
+                        dashes,
+                        blanked,
+                        geometric=bool(part.width),
+                    )
+                return
+            # A zero line weight denotes a hairline. Non-scaling stroke would
+            # also change dash lengths from drawing units to screen pixels.
+            if not screen and not dashes and (s.line_width or 0) <= 0:
+                attrs["vector-effect"] = "non-scaling-stroke"
+                width = 1.0
+            self._stroke(group, g, attrs, color, width, dashes, blanked)
+
+    def _stroke(
+        self,
+        group: Element,
+        g: Curve,
+        attrs: dict[str, str],
+        color: str,
+        width: float,
+        dashes: tuple[float, ...],
+        blanked: bool,
+        *,
+        geometric: bool = False,
+    ) -> None:
+        screen = self.screen
+        window = self.grid if screen else None
         close = isinstance(g, Polyline) and g.closed
-        # A zero line weight denotes a hairline. Non-scaling stroke would
-        # also change dash lengths from drawing units to screen pixels.
-        if not s.dashes and (s.line_width or 0) <= 0:
-            attrs["vector-effect"] = "non-scaling-stroke"
-            width = 1.0
         if (
             isinstance(g, (Line, Polyline))
             and not blanked
-            and len(s.dashes) == 2
-            and s.dashes[0] >= -s.dashes[1] > 0
+            and len(dashes) == 2
+            and dashes[0] >= -dashes[1] > 0
         ):
             # Reset simple dash patterns at each vertex, before viewport clipping.
             points = (g.start, g.end) if isinstance(g, Line) else g.points
@@ -285,18 +446,54 @@ def _draw(
                     stroke=color,
                     fill="none",
                     **{"stroke-width": _n(width)},
-                    **_centered_dashes(math.dist(p, q), s.dashes[0], -s.dashes[1]),
+                    **_centered_dashes(math.dist(p, q), dashes[0], -dashes[1]),
                 )
             return
+        if window is not None and not dashes and width == self.base_width:
+            if isinstance(g, Line):
+                g = Line(window.snap(g.start), window.snap(g.end))
+            elif isinstance(g, Polyline):
+                g = Polyline(tuple(map(window.snap, g.points)), g.closed)
         path = _path(g) + ("Z" if close else "")
-        dashes = _dashes(s.dashes, width)
+        dash_attrs = _dashes(dashes, width, geometric=geometric)
+        if self.grid and self.grid.thumbnail:
+            if (
+                isinstance(g, (Arc, Polyline))
+                and len(dashes) == 2
+                and dashes[1] < 0
+                and "stroke-linecap" in dash_attrs
+            ):
+                period = sum(map(abs, dashes))
+                if (
+                    isinstance(g, Polyline)
+                    and g.closed
+                    and not blanked
+                    and all(math.dist(p, q) < period for p, q in pairwise(g.points))
+                ):
+                    # A short closed dotted polygon marks each corner.
+                    # A continuous dash run can skip entire sides.
+                    points = g.points
+                    if points[0] == points[-1]:
+                        points = points[:-1]
+                    path = "".join(f"M{_xy(self.grid.snap(p))}h0" for p in points)
+                    width = max(width, 1 / self.grid.zoom)
+                    dash_attrs = {"stroke-linecap": "round"}
+                else:
+                    dash_attrs = _preview_dots(g, period)
+            elif (
+                isinstance(g, Line)
+                and len(dashes) in (4, 6)
+                and dashes[0] > 0
+                and all(d < 0 for d in dashes[1::2])
+            ):
+                dash_attrs = _preview_chain(g, dashes, dash_attrs)
         if (
             isinstance(g, Line)
-            and len(s.dashes) == 2
-            and s.dashes[1] < 0
-            and "stroke-linecap" in dashes
+            and len(dashes) == 2
+            and dashes[1] < 0
+            and "stroke-linecap" in dash_attrs
         ):
-            inner = _dotted_line(g, s.dashes[0], -s.dashes[1])
+            inner = _dotted_line(g, dashes[0], -dashes[1])
             if inner:
                 SubElement(
                     group,
@@ -314,13 +511,15 @@ def _draw(
             attrs,
             d=path,
             stroke=color,
-            fill="white" if blanked else "none",
+            fill=("black" if screen else "white") if blanked else "none",
             **{"stroke-width": _n(width)},
-            **dashes,
+            **dash_attrs,
         )
 
 
-def _screen_hairlines(defs: Element, paper: Element, w: float, h: float) -> None:
+def _screen_hairlines(
+    defs: Element, paper: Element, w: float, h: float, view_box: str
+) -> None:
     """Keep fine solid strokes legible at thumbnail sizes without changing print weights."""
     widths = {
         p.attrib["stroke-width"]
@@ -339,7 +538,7 @@ def _screen_hairlines(defs: Element, paper: Element, w: float, h: float) -> None
             continue
         rules.append(
             f"@media screen and (max-width:{_n(x)}px),screen and (max-height:{_n(y)}px){{"
-            f'svg[viewBox="0 0 {_n(w)} {_n(h)}"] path[data-entity][stroke-width="{width}"]'
+            f'svg[viewBox="{view_box}"] path[data-entity][stroke-width="{width}"]'
             ":not([stroke-dasharray]):not([vector-effect]){vector-effect:non-scaling-stroke;stroke-width:1px}}"
         )
     if rules:
@@ -381,22 +580,68 @@ def render(
     font_map: Mapping[str, str] | None = None,
     shx_fonts: ShxFonts = (),
     viewer_text: bool = False,
+    viewer_size: tuple[int, int] | None = None,
+    viewer_font: ViewerFont | None = None,
+    preview_window: bool = False,
 ) -> str:
     if len(drawing.sheets) != 1 or drawing.space != "paper":
         raise ValueError("Select one sheet for SVG output")
     sheet = drawing.sheets[0]
-    if not sheet.size or min(sheet.size) <= 0:
-        raise ValueError("SVG requires a positive sheet size")
-    w, h = sheet.size
-    unit_scale = _line_sheet_scale(drawing, w, h)
+    w, h = sheet.size or (0.0, 0.0)
+    if min(w, h) <= 0:
+        if not preview_window:
+            raise ValueError("SVG requires a positive sheet size")
+        # A line symbol may have zero paper height. KOSCAD also writes
+        # -1e20 for missing extents. Use the origin for the y flip in
+        # both cases to avoid cancelling the independent !DP coordinates.
+        w = h = 0.0
+    unit_scale = 1.0 if preview_window else _line_sheet_scale(drawing, w, h)
     scale = _MM.get(sheet.unit or "")
     suffix = "mm" if scale else ""
+    screen = viewer_size is not None
+    if screen and preview_window:
+        raise ValueError("Choose either viewer_size or preview_window")
+    if viewer_font is not None and not screen:
+        raise ValueError("viewer_font requires viewer_size")
+    grid = None
+    preview_pixel = None
+    offset = {}
+    vw, vh = w, h
+    if viewer_size is not None:
+        grid = ViewerWindow.fit(viewer_size, w, h)
+        width, height = map(str, viewer_size)
+        view_box = f"0 0 {width} {height}"
+        transform = grid.transform()
+        base_width = 1 / grid.zoom
+    else:
+        transform = f"translate(0 {_n(h)}) scale(1 -1)"
+        if preview_window:
+            left, top, vw, vh = preview_box(drawing, h)
+            view_box = " ".join(map(_n, (left, top, vw, vh)))
+            offset = {"x": _n(left), "y": _n(top)}
+        else:
+            view_box = f"0 0 {_n(w * unit_scale)} {_n(h * unit_scale)}"
+            if unit_scale != 1:
+                transform = f"scale({_n(unit_scale)}) " + transform
+        if preview_window and drawing.info.preview_size:
+            cols, rows = drawing.info.preview_size
+            width, height = str(cols), str(rows)
+            grid = ViewerWindow.preview((cols, rows), left, h - top, vw, vh)
+            preview_pixel = 1 / grid.zoom
+        else:
+            if preview_window:
+                # Keep the cell layout in physical units when the
+                # thumbnail was not decoded, without assuming a DPI.
+                preview_pixel = 0.0
+            width = _n(vw * (scale or 1)) + suffix
+            height = _n(vh * (scale or 1)) + suffix
+        base_width = preview_pixel or (math.hypot(w, h) or math.hypot(vw, vh)) * 0.0015
     root = Element(
         "svg",
         xmlns="http://www.w3.org/2000/svg",
-        width=_n(w * (scale or 1)) + suffix,
-        height=_n(h * (scale or 1)) + suffix,
-        viewBox=f"0 0 {_n(w * unit_scale)} {_n(h * unit_scale)}",
+        width=width,
+        height=height,
+        viewBox=view_box,
         overflow="hidden",
     )
     SubElement(root, "title").text = _safe(
@@ -405,20 +650,28 @@ def render(
     defs = SubElement(root, "defs")
     # Preserve the physical size for print while making sub-pixel symbols
     # visible when the SVG is opened in its own browser window.
-    if scale and min(w, h) * scale < 25.4 / 96:
+    if not screen and not preview_window and scale and min(w, h) * scale < 25.4 / 96:
         SubElement(
             defs, "style"
         ).text = "@media screen{svg:root{width:100%;height:100%}}"
-    SubElement(root, "rect", width="100%", height="100%", fill="white")
+    SubElement(
+        root,
+        "rect",
+        offset,
+        width="100%",
+        height="100%",
+        fill="black" if screen else "white",
+    )
     paper = SubElement(
         root,
         "g",
         {"stroke-linejoin": "round"},
-        transform=f"translate(0 {_n(h)}) scale(1 -1)",
+        transform=transform,
     )
-    if unit_scale != 1:
-        paper.set("transform", f"scale({_n(unit_scale)}) " + paper.attrib["transform"])
+    if screen:
+        paper.set("shape-rendering", "crispEdges")
     masks: dict[int, list[str]] = {}
+    full_windows: set[int] = set()
     if clip and unit_scale == 1:
         for i, v in enumerate(drawing.views):
             names = []
@@ -427,7 +680,10 @@ def render(
                 parent = SubElement(
                     defs, "clipPath", id=names[-1], clipPathUnits="userSpaceOnUse"
                 )
-                SubElement(parent, "polygon", points=" ".join(map(_xy, v.window)))
+                if screen and set(v.window) == {(0, 0), (w, 0), (w, h), (0, h)}:
+                    full_windows.add(i)
+                points = grid.mask(v.window) if grid else v.window
+                SubElement(parent, "polygon", points=" ".join(map(_xy, points)))
             if v.boundary:
                 names.append(f"shape{i}")
                 parent = SubElement(
@@ -438,12 +694,42 @@ def render(
                 )
             masks[i] = names
     scales = _symbol_scales(drawing)
-    lettering = Lettering(defs, drawing.info.version, font_map, shx_fonts, viewer_text)
-    if shx_fonts:
+    outline_font = None
+    if viewer_font is not None:
+        texts = (
+            e.geometry.text for e in drawing.entities if isinstance(e.geometry, Text)
+        )
+        outline_font = OutlineFont(viewer_font, texts)
+    lettering = Lettering(
+        defs,
+        drawing.info.version,
+        font_map,
+        shx_fonts,
+        viewer_text,
+        screen=screen,
+        outline_font=outline_font,
+        preview_pixel=preview_pixel,
+    )
+    if shx_fonts or outline_font:
         root.set("xmlns:xlink", "http://www.w3.org/1999/xlink")
-    base_width = math.hypot(w, h) * 0.0015
+
+    def group_key(item: DrawingEntity) -> tuple[int | None, bool]:
+        view = item.source.view_index
+        # Viewer TrueType labels can extend into the margin when the camera
+        # covers the whole sheet. Keep partial windows and explicit shapes.
+        overflow = (
+            view is not None
+            and view in full_windows
+            and not shx_fonts
+            and isinstance(item.geometry, Text)
+        )
+        return view, overflow
+
+    triangles = preview_triangles(drawing) if preview_window else {}
+    canvas = _Canvas(drawing, defs, base_width, lettering, grid, screen, triangles)
+    visibility = ViewerVisibility(drawing, clip) if screen else None
     index = 0
-    for key, items in groupby(drawing.entities, lambda e: e.source.view_index):
+    for (key, overflow), items in groupby(drawing.entities, group_key):
         if key is None:
             group = SubElement(paper, "g", {"data-sheet": str(sheet.id)})
         else:
@@ -452,11 +738,19 @@ def render(
                 paper, "g", {"data-view": str(v.id), "data-mapping": str(v.mapping_id)}
             )
             for name in masks.get(key, []):
+                if overflow and name == f"window{key}":
+                    continue
                 group = SubElement(group, "g", {"clip-path": f"url(#{name})"})
         for item in items:
             placement = item.source.parent_placement
             factor = scales[placement] if placement is not None else 1.0
-            _draw(group, item, defs, base_width, index, factor, lettering)
+            parent = group
+            if visibility and (reason := visibility.hidden(item)):
+                parent = SubElement(
+                    group, "g", {"display": "none", "data-viewer-hidden": reason}
+                )
+            canvas.draw(parent, item, index, factor)
             index += 1
-    _screen_hairlines(defs, paper, w, h)
+    if not screen:
+        _screen_hairlines(defs, paper, vw, vh, view_box)
     return tostring(root, encoding="unicode") + "\n"

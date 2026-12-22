@@ -36,10 +36,54 @@ def _source(entity: Any, group: Row) -> None:
     entity.set_xdata(_APP, tags)
 
 
+def mask_terminators(outlines: list[Any]) -> None:
+    """Place a DXF WIPEOUT just behind each opaque terminator boundary."""
+    groups: dict[str, list[Any]] = defaultdict(list)
+    for edge in outlines:
+        groups[edge.dxf.owner].append(edge)
+    for members in groups.values():
+        space = members[0].get_layout()
+        original = list(space)
+        masks: dict[str, list[Any]] = defaultdict(list)
+        for edge in members:
+            # WIPEOUT supports only straight edges. Keep the exact conic
+            # for the outline and approximate just its interior mask.
+            if edge.dxftype() == "HATCH":
+                # A partially clipped marker has separate open strokes.
+                # Its background may consist of several disjoint polygons.
+                rings = [[v[:2] for v in p.vertices] for p in edge.paths]
+            elif edge.dxftype() == "LWPOLYLINE":
+                rings = [edge.get_points("xy")]
+            else:
+                turn = 360.0 if edge.dxftype() == "CIRCLE" else math.tau
+                rings = [list(edge.vertices(turn * i / 96 for i in range(96)))]
+            for points in rings:
+                if len({p[0] for p in points}) < 2 or len({p[1] for p in points}) < 2:
+                    continue
+                mask = space.add_wipeout(points)
+                mask.dxf.layer = edge.dxf.layer
+                mask.dxf.invisible = edge.dxf.invisible
+                masks[edge.dxf.handle].append(mask)
+        # Reorder only this entity space. Ownership and handles stay intact.
+        ordered = []
+        for entity in original:
+            if additions := masks.get(entity.dxf.handle):
+                ordered.extend(additions)
+                if entity.dxftype() == "HATCH":
+                    space.delete_entity(entity)
+                    continue
+            ordered.append(entity)
+        space.entity_space.clear()
+        space.entity_space.extend(ordered)
+
+
 def _leader(space: Any, rows: list[tuple[Row, Any]], group: Row) -> bool:
     emitted = False
     for row, entity in rows:
         if row["source"]["metadata"].get("role") != "leader_line":
+            continue
+        if row.get("metadata", {}).get("kosdic", {}).get("segment_widths"):
+            # A LEADER cannot carry a taper or bulged polyline segment.
             continue
         if row["kind"] == "LWPOLYLINE" and not row["closed"]:
             points = row["vertices"]
@@ -71,6 +115,12 @@ def _leader(space: Any, rows: list[tuple[Row, Any]], group: Row) -> bool:
         )
         override.commit()
         _source(leader, group)
+        # Preserve draw order, especially when the leader runs under a
+        # blanked terminator. new_entity appends the leader to the space.
+        records = space.entity_space
+        at = records.entities.index(entity)
+        records.remove(leader)
+        records.insert(at, leader)
         space.delete_entity(entity)
         emitted = True
     return emitted

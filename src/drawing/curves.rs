@@ -365,19 +365,21 @@ impl Geometry {
     }
 }
 
+pub(super) fn joined(a: Point, b: Point) -> bool {
+    length(sub(a, b)) <= 1e-7 + 1e-13 * length(a).max(length(b))
+}
+
 // Some files give every segment a reversed sense, then enumerate the
 // segments backwards around a boundary. Retain the specified directions,
 // and change order only if the whole loop joins without adding any edge.
-fn closed(segments: &[Segment], reversed: bool) -> bool {
+pub(super) fn closed(segments: &[Segment], reversed: bool) -> bool {
     !segments.is_empty()
         && (0..segments.len()).all(|i| {
             let first = segments[i].geometry.endpoint(!reversed);
             let next = segments[(i + 1) % segments.len()]
                 .geometry
                 .endpoint(reversed);
-            first
-                .zip(next)
-                .is_some_and(|(a, b)| length(sub(a, b)) <= 1e-7 + 1e-13 * length(a).max(length(b)))
+            first.zip(next).is_some_and(|(a, b)| joined(a, b))
         })
 }
 
@@ -390,4 +392,56 @@ pub(super) fn join_boundary(segments: &mut [Segment]) -> (bool, bool) {
         return (true, true);
     }
     (false, false)
+}
+
+/// KOSCAD 1.1 uses a repeated first reference as a closure marker. In
+/// some all-reversed polylines the last edge is a zero-length placeholder
+/// at its predecessor. Require the named width pairs to confirm the edge
+/// count and check *every* other join before inferring the missing end.
+pub(super) fn closing_edge(
+    doc: &Document,
+    target_id: u64,
+    edges: &mut Vec<Segment>,
+    widths: &[[f64; 2]],
+) -> Option<u64> {
+    let n = edges.len().checked_sub(1)?;
+    if doc.info.version.as_deref() != Some("1.1")
+        || n < 3
+        || widths.len() != n
+        || !widths.iter().flatten().all(|&v| v == widths[0][0])
+    {
+        return None;
+    }
+    let segments = doc.record(target_id, "COMPOSITE_CURVE")?.list(1)?;
+    if segments.len() != edges.len()
+        || segments[0].reference()? != segments[n].reference()?
+        || edges[0].id != edges[n].id
+    {
+        return None;
+    }
+    let Geometry::Line { start, end } = edges[n - 1].geometry else {
+        return None;
+    };
+    let other = edges[0].geometry.endpoint(true)?;
+    if start != end || joined(other, start) {
+        return None;
+    }
+    for (i, segment) in segments[..n].iter().enumerate() {
+        let member = doc.record(segment.reference()?, "COMPOSITE_CURVE_SEGMENT")?;
+        if member.string(1)? != "F" || member.id(2)? != edges[i].id {
+            return None;
+        }
+        if i > 0
+            && !joined(
+                edges[i - 1].geometry.endpoint(false)?,
+                edges[i].geometry.endpoint(true)?,
+            )
+        {
+            return None;
+        }
+    }
+    edges.pop();
+    let closing = edges.last_mut()?;
+    closing.geometry = Geometry::Line { start: other, end };
+    Some(closing.id)
 }

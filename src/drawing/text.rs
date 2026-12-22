@@ -52,28 +52,61 @@ pub(super) struct AttributeValues<'a> {
 
 #[derive(Default)]
 struct Assignments<'a> {
-    values: Vec<&'a str>,
+    values: Vec<(usize, &'a str)>,
     next: Cell<usize>,
 }
 
-impl<'a> AttributeValues<'a> {
-    pub(super) fn next(&self, attribute: &TextAttribute) -> Option<&'a str> {
-        // Bind equal tags in occurrence order. Ordinary text between two
-        // attributes must not consume a value. Reuse a lone assignment.
-        let assignments = self.by_tag.get(&attribute.tag.trim().to_lowercase())?;
-        let i = assignments.next.get();
-        if i + 1 < assignments.values.len() {
-            assignments.next.set(i + 1);
+pub(super) enum Label<'a> {
+    Literal,
+    Tag,
+    Assigned(&'a str),
+}
+
+pub(super) fn label<'a>(
+    attribute: Option<&TextAttribute>,
+    bindings: Option<&AttributeValues<'a>>,
+    viewer_position: Option<usize>,
+) -> Label<'a> {
+    let Some(attr) = attribute else {
+        return Label::Literal;
+    };
+    let values = bindings.and_then(|b| b.by_tag.get(&attr.tag.trim().to_lowercase()));
+    if let Some(position) = viewer_position {
+        // Viewer 1.3.001 uses the last matching pair up to the model
+        // item's position, including intervening non-attribute items.
+        // An unplaced definition displays its tags, even for constants.
+        if bindings.is_some() && attr.constant {
+            return Label::Literal;
         }
-        (!attribute.constant).then(|| assignments.values[i])
+        return values
+            .and_then(|a| {
+                let n = a.values.partition_point(|&(i, _)| i <= position);
+                n.checked_sub(1).map(|i| a.values[i].1)
+            })
+            .map_or(Label::Tag, Label::Assigned);
+    }
+    // For drawing data, bind equal tags in occurrence order. Ordinary
+    // text between two attributes must not consume a value.
+    let Some(assignments) = values else {
+        return Label::Literal;
+    };
+    let i = assignments.next.get();
+    if i + 1 < assignments.values.len() {
+        assignments.next.set(i + 1);
+    }
+    if attr.constant {
+        Label::Literal
+    } else {
+        Label::Assigned(assignments.values[i].1)
     }
 }
 
 // Attribute_subfigure_locate, items 12-13. The 1.2 exchange diagram
 // uses "Tag:value;Tag:value", while KOSCAD also emits "Tag;value;Tag;value".
 // Preserve empty values and the order of repeated assignments.
-pub(super) fn attribute_values(name: &str) -> AttributeValues<'_> {
+pub(super) fn attribute_values(name: &str, viewer: bool) -> AttributeValues<'_> {
     let mut values = AttributeValues::default();
+    let mut position = 0;
     let mut bind = |tag: &str, value| {
         if !tag.trim().is_empty() {
             values
@@ -81,10 +114,13 @@ pub(super) fn attribute_values(name: &str) -> AttributeValues<'_> {
                 .entry(tag.trim().to_lowercase())
                 .or_default()
                 .values
-                .push(value);
+                .push((position, value));
         }
+        position += 1;
     };
-    if name.split_terminator(';').all(|s| s.contains(':')) {
+    // The viewer reads alternating fields even for 1.2 files. The
+    // standard reader additionally supports the exchange diagram form.
+    if !viewer && name.split_terminator(';').all(|s| s.contains(':')) {
         for (tag, value) in name.split_terminator(';').filter_map(|s| s.split_once(':')) {
             bind(tag, value.trim());
         }
@@ -174,7 +210,7 @@ pub(super) fn resolve(
     transform: Transform,
     style: &Style,
     attribute: Option<TextAttribute>,
-    value_override: Option<&str>,
+    label: Label<'_>,
 ) -> ShapeResult<Text> {
     let item = doc.entity(id).ok_or(Invalid("Missing text literal"))?;
     let extended = item.record("TEXT_LITERAL_WITH_EXTENT");
@@ -193,7 +229,11 @@ pub(super) fn resolve(
     let original = literal
         .string(offset)
         .ok_or(Invalid("Missing text content"))?;
-    let text = value_override.unwrap_or(original);
+    let text = match label {
+        Label::Literal => original,
+        Label::Tag => attribute.as_ref().map_or(original, |a| a.tag.as_str()),
+        Label::Assigned(value) => value,
+    };
     let axis = literal
         .id(offset + 1)
         .and_then(|i| doc.axis(i))
@@ -283,9 +323,9 @@ pub(super) fn resolve(
     }
     Ok(Text {
         name: name.unwrap_or_default().to_owned(),
-        attribute,
         text: text.to_owned(),
         literal: (text != original).then(|| original.to_owned()),
+        attribute,
         insert: matrix.origin(),
         height,
         width_factor,

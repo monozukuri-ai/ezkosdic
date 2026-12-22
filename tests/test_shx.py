@@ -250,3 +250,209 @@ def test_reject_duplicate_and_nested_shapes(tmp_path):
     subshape = latin(tmp_path / "loop.shx", mark=bytes([0, 7, 65, 0]))
     with pytest.raises(ValueError, match=r"Invalid SHX glyph for U\+0041"):
         sample("A").to_svg(shx_fonts=[subshape])
+
+
+def test_viewer_bulge_uses_chords_for_the_path_and_anchor(tmp_path):
+    doc = sample("B", align="topline right")
+    path = latin(tmp_path / "test.shx")
+    root = ET.fromstring(doc.to_svg(shx_fonts=path, viewer_size=(1200, 800)))
+    mark = root.find("{*}defs/{*}path")
+    assert mark.get("d").count("L") == 16
+    assert "C" not in mark.get("d")
+    assert mark.get("stroke-width") == "1"
+    assert mark.get("vector-effect") == "non-scaling-stroke"
+    assert root.find(".//{*}use").get("transform") == "translate(-0.5 -1)"
+    paper = ET.fromstring(doc.to_svg(shx_fonts=path))
+    assert "C" in paper.find("{*}defs/{*}path").get("d")
+
+
+@pytest.mark.parametrize("direction", ["UP", "LEFT", "DOWN", "RIGHT"])
+def test_only_down_selects_stacked_shapes_in_the_viewer(tmp_path, direction):
+    doc = sample("A한", path=direction)
+    fonts = [
+        latin(tmp_path / "a.shx", STACKED),
+        korean(tmp_path / "b.shx", mark=STACKED),
+    ]
+    root = ET.fromstring(doc.to_svg(viewer_size=(800, 600), shx_fonts=fonts))
+    suffix = "-v" if direction == "DOWN" else ""
+    assert [p.get(HREF) for p in root.findall(".//{*}use")] == [
+        "#glyph-41" + suffix,
+        "#glyph-D55C" + suffix,
+    ]
+
+
+def legacy_preview(label, *, spacing=0.6664, version=b"1.1", font="dotum.ttf"):
+    from kosdic_data import LINE
+    from test_preview_window import sheet
+
+    return kos.loads(
+        sheet()
+        .replace(b"KOSDIC : 1.2", b"KOSDIC : " + version)
+        .replace(
+            LINE.encode(),
+            lettering(
+                label, height=2.0, width=2.0, spacing=spacing, font=font
+            ).encode(),
+        )
+    )
+
+
+def test_proportional_preview_keeps_pen_up_advances_and_font_map_precedence(tmp_path):
+    font = latin(tmp_path / "latin.shx")
+    doc = legacy_preview("A A", font="Dotum.ttf")
+    svg = doc.to_svg(shx_fonts=font, preview_window=True)
+    root = ET.fromstring(svg)
+    glyphs = root.findall(".//{*}use")
+    origins = [float(g.get("transform").split("(")[1].split()[0]) for g in glyphs]
+    assert len(origins) == 2
+    assert origins[1] - origins[0] == pytest.approx((1.2 + 0.5) * 0.98)
+    assert "<use" not in doc.to_svg(
+        shx_fonts=font, preview_window=True, font_map={"dotum": "Live Face"}
+    )
+    ordinary = legacy_preview("A A")
+    assert doc.to_svg(shx_fonts=font) == ordinary.to_svg(shx_fonts=font)
+
+
+def test_koscad_preview_strokes_use_full_and_half_width_cells(tmp_path):
+    fonts = [latin(tmp_path / "latin.shx"), korean(tmp_path / "korean.shx")]
+    doc = legacy_preview("A한A")
+    root = ET.fromstring(doc.to_svg(shx_fonts=fonts, preview_window=True))
+    label = root.find(".//{*}g[@role='img']")
+    assert label.get("aria-label") == "A한A"
+    assert label.get("shape-rendering") == "crispEdges"
+    assert len(root.findall("{*}defs/{*}path")) == 2
+    glyphs = label.findall("{*}use")
+    assert glyphs[1].get(HREF) == "#glyph-D55C-cell"
+    origins = [float(g.get("transform").split("(")[1].split()[0]) for g in glyphs]
+    assert origins[1] - origins[0] == pytest.approx(0.6666)
+    assert origins[2] - origins[1] == pytest.approx(1.3332)
+    assert all(float(g.get("stroke-width")) > 0 for g in glyphs)
+    assert "kosdic-cell" not in doc.to_svg(shx_fonts=fonts)
+    assert "kosdic-cell" not in doc.to_svg(shx_fonts=fonts, viewer_size=(500, 300))
+    assert "kosdic-cell" not in doc.to_svg(
+        shx_fonts=fonts, preview_window=True, font_map={"Dotum": "Mapped Face"}
+    )
+
+
+def test_preview_strokes_preserve_standard_spacing_and_whole_missing_runs(tmp_path):
+    font = latin(tmp_path / "latin.shx")
+    for doc in [
+        legacy_preview("AB", spacing=0.2),
+        legacy_preview("AB", version=b"1.2"),
+    ]:
+        svg = doc.to_svg(shx_fonts=font, preview_window=True)
+        assert "kosdic-cell" not in svg and "kosdic-glyph" in svg
+    root = ET.fromstring(
+        legacy_preview("A한").to_svg(shx_fonts=font, preview_window=True)
+    )
+    assert root.find(".//{*}text").text == "A한"
+    assert root.find(".//{*}use") is None
+
+
+def test_rotated_drafting_cells_match_live_advances(tmp_path):
+    from test_preview_window import symbol
+
+    fonts = [latin(tmp_path / "latin.shx"), korean(tmp_path / "korean.shx")]
+    doc = kos.loads(symbol("A한A", style="LANETEXT", width=1.1))
+    root = ET.fromstring(doc.to_svg(preview_window=True, shx_fonts=fonts))
+    glyphs = root.findall(".//{*}use")
+    assert len(glyphs) == 3
+    x = [float(g.get("transform").split("(")[1].split()[0]) for g in glyphs]
+    assert x[1] - x[0] == pytest.approx(20 / 21)
+    assert x[2] - x[1] == pytest.approx(28 / 21)
+    assert all(" 0.98)" in g.get("transform") for g in glyphs)
+    assert "<use" not in doc.to_svg(
+        preview_window=True, shx_fonts=fonts, font_map={"dotum": "Override"}
+    )
+
+
+@pytest.mark.parametrize("style", ["STXT", "WSTXT"])
+def test_compressed_table_anchor_and_full_digit_cell_pitch(tmp_path, style):
+    from test_preview_window import symbol
+
+    # Synthetic Latin glyphs isolate the cell origins from font metrics.
+    font = latin(tmp_path / "latin.shx")
+    value = (
+        symbol("AA", style=style, width=1.5)
+        .replace(b"WITH_EXTENT('','AA'", b"WITH_EXTENT('Q;Quantity;T;F','AA'")
+        .replace(b"'Edges;T'", b"'Edges;T;Attribute_text_string'")
+    )
+    doc = kos.loads(value)
+    g = next(doc.to_paper().of_kind("text")).geometry
+    assert g.attribute.tag == "Q" and g.width_factor == 0.75
+    root = ET.fromstring(doc.to_svg(preview_window=True, shx_fonts=font))
+    uses = root.findall(".//{*}use")
+    pitch = 20 / 21
+    origins = [float(u.get("transform").split("(")[1].split()[0]) for u in uses]
+    assert origins == pytest.approx([0.0625 - 0.75 * pitch, 0.0625 + 0.25 * pitch])
+    # Changing letter width leaves the pen round and glyph reuse intact.
+    assert len(root.findall(".//{*}defs/{*}path")) == 1
+    assert all("scale(0.98 0.98)" in u.get("transform") for u in uses)
+    live = ET.fromstring(doc.to_svg(preview_window=True))
+    spans = live.findall(".//{*}tspan")
+    assert [float(p.get("x")) for p in spans] == pytest.approx(
+        [-25 * pitch, 75 * pitch]
+    )
+    caption = kos.loads(symbol("AA=", style=style, width=1.5))
+    live = ET.fromstring(caption.to_svg(preview_window=True))
+    spans = live.findall(".//{*}tspan")
+    assert [float(p.get("x")) for p in spans] == pytest.approx(
+        [-75 * pitch, 0.0, 75 * pitch]
+    )
+
+
+@pytest.mark.parametrize(
+    "style,attribute,pitch,anchor",
+    [
+        ("SYMBTEXT", True, 0.6666, 0.75),
+        ("SYMBTEXT", False, 0.49995, 1.0),
+        ("HS", False, 0.49995, 1.3),
+    ],
+)
+def test_preview_shx_respects_pitch_and_anchor_independently(
+    tmp_path, style, attribute, pitch, anchor
+):
+    from test_preview_window import compressed_symbol
+
+    doc = compressed_symbol("AA", style, attribute=attribute)
+    font = latin(tmp_path / "latin.shx")
+    svg = ET.fromstring(doc.to_svg(preview_window=True, shx_fonts=font))
+    uses = svg.findall(".//{*}use")
+    origins = [float(u.get("transform").split("(")[1].split()[0]) for u in uses]
+    first = 0.0625 - 0.03 - anchor * pitch
+    assert origins == pytest.approx([first, first + pitch])
+    assert all("scale(0.92 0.92)" in u.get("transform") for u in uses)
+
+
+def test_mixed_symbol_attribute_keeps_full_hangul_cell(tmp_path):
+    from test_preview_window import compressed_symbol
+
+    fonts = [latin(tmp_path / "latin.shx"), korean(tmp_path / "big.shx")]
+    doc = compressed_symbol("A한B", "SYMBTEXT", attribute=True)
+    root = ET.fromstring(doc.to_svg(preview_window=True, shx_fonts=fonts))
+    uses = root.findall(".//{*}use")
+    origins = [float(u.get("transform").split("(")[1].split()[0]) for u in uses]
+    pitch = 0.6666
+    start = 0.0625 - 0.03 - 0.75 * 2 * pitch
+    assert origins == pytest.approx([start, start + pitch, start + 3 * pitch])
+
+    live = ET.fromstring(doc.to_svg(preview_window=True))
+    spans = live.findall(".//{*}tspan")
+    assert [t.text for t in spans] == ["A", "한", "B"]
+    assert [float(t.get("x")) for t in spans] == pytest.approx([-88.88, 44.44, 177.76])
+    latin_width, hangul, last = [float(t.get("textLength")) for t in spans]
+    assert hangul == pytest.approx(2 * latin_width)
+    assert last == latin_width
+    assert "<tspan" not in doc.to_svg()
+    assert "<tspan" not in doc.to_svg(preview_window=True, font_map={"*": "Custom"})
+
+
+@pytest.mark.parametrize("options", [{}, {"viewer_size": (1246, 785)}])
+def test_long_shx_run_uses_the_same_centre_across_interpreters(tmp_path, options):
+    # Ten 1.2-unit advances plus a one-unit final glyph give an exact
+    # 13-unit run. Incremental summation may displace its middle origin.
+    font = latin(tmp_path / "latin.shx")
+    root = ET.fromstring(sample("A" * 11).to_svg(shx_fonts=font, **options))
+    glyphs = root.findall(".//{*}use")
+    assert len(glyphs) == 11
+    assert glyphs[5].get("transform") == "translate(-0.5 -0.5)"

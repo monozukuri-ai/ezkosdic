@@ -10,7 +10,7 @@ from itertools import chain
 from typing import Any
 
 from ._ir_geometry import _boundary, geometry_fields
-from .document import Diagnostic, Document
+from .document import Diagnostic, Document, StrokeMode
 from .drawing import (
     XY,
     Arc,
@@ -339,6 +339,7 @@ def build_layouts(
     blocks: bool,
     clip: bool,
     clip_tolerance: float | None,
+    stroke_mode: StrokeMode,
 ) -> IRResult:
     if not drawing.sheets:
         raise ValueError("Layout export requires a drawing sheet")
@@ -403,7 +404,15 @@ def build_layouts(
         # sheet annotations relative to any flattened images.
         paper = Drawing._from_native(
             doc._native.drawing(
-                sheet_id, view_id, False, False, True, clip, clip_tolerance, True
+                sheet_id,
+                view_id,
+                False,
+                False,
+                True,
+                clip,
+                clip_tolerance,
+                True,
+                stroke_mode=stroke_mode,
             ),
             doc.info,
         )
@@ -414,7 +423,9 @@ def build_layouts(
         )
         writer.drawing = replace(paper, entities=items)
         writer.blocks = False
-        writer.items()
+        writer.items(
+            sheet_scales={s.id: _MM.get(s.unit or "", 1.0) for s in paper.sheets}
+        )
         for j, entity in enumerate(writer.ordered(None), 1):
             entity["id"] = f"p{j}"
             pages[entity["source"]["metadata"]["sheet_id"]]["entities"].append(entity)

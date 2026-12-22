@@ -109,7 +109,8 @@ sheets at once or select a single sheet for SVG or flattened DXF. Use
 `view_id` to keep only sheets containing that view and omit sheet-only
 entities. `source.view_index` distinguishes repeated placements
 of the same view. `doc.to_svg()` returns a standalone string with live
-text and viewport masks. SVG needs a positive sheet size and no DXF extra.
+text and viewport masks. Paper SVG needs a positive sheet size. The base
+package includes the SVG renderer.
 
 In SVG previews, explicit symbol strokes follow the insertion scale.
 Nonuniform scales use the geometric mean of the two scale factors.
@@ -123,6 +124,105 @@ one-dimensional hairline symbols, SVG can rescale the viewBox and drawing
 together to keep the line visible. SVG draws arcs with sweeps up to
 `1e-7` radians as chords to avoid spurious loops at nearly coincident
 endpoints. The drawing and DXF retain the arc parameters.
+
+Polyline start and end widths are available in `source.segment_widths`
+when the numbered curve styles match the edges. Each pair uses the
+original coordinate system. Clipping interpolates widths at the new
+endpoints. SVG draws tapered straight and bulged edges as contours.
+For dashed lines the contour clips the strokes. On an affine image of a
+circular arc, dash spacing follows the angle on an equal-area circle.
+IR stores the projected linear and circular widths in
+`metadata.kosdic.segment_widths`. Use `IRResult.to_dxf()` or
+`doc.write_dxf()` to restore editable DXF polyline widths and bulges.
+Flattening a nonuniform insertion can project oblique end faces or turn
+arcs into ellipses. For these projections the DXF writer uses a scaled
+block containing the original widths. Check `metadata.kosdic.width_insert`
+and the export diagnostics. If the source was already elliptical, the IR
+preserves the original pair in source metadata only.
+
+Choose how the flattened sheet handles geometric widths with `stroke_mode`.
+
+| Mode | Paper geometry | Default for |
+| --- | --- | --- |
+| `"centerline"` | Trim each centreline and interpolate the start and end widths. | `to_paper()`, `to_drawing(space="paper")` |
+| `"mask"` | Keep editable widths and clip the visible stroke with a spatial filter. A wide edge can be visible even if its centreline is outside the camera. | Paper IR, paper DXF and flattened views on a layout |
+| `"outline"` | Expand each wide edge, dash or dot to a solid fill before clipping. Straight edges and constant-width circular arcs can retain analytic boundaries. | Opt in with `space="paper"` |
+
+For example, a renderer that drops widths inside a nonuniform block might
+show an elliptical centreline. For printing, use the filled contours.
+
+```python
+doc.write_dxf("print.dxf", space="paper", stroke_mode="outline")
+```
+
+In mask mode, apply each polygon in `source.stroke_clip` to the stroke.
+The IR keeps the polygons in `source.metadata.stroke_clip`. Like a label
+clip, the filter belongs to the occurrence on the sheet. A CAD reader
+must support XCLIP to use it. In outline mode, `clip_tolerance` also
+controls the sampling of tapered arcs and elliptical contours.
+Very dense or invalid dash patterns retain the editable curve with a
+`dashed-stroke` diagnostic. The stroke mode only affects paper geometry.
+SVG uses its own vector paths and clipping masks.
+
+### Viewer and saved preview windows
+
+Use `viewer_size` to fit a sheet into the **client area** of KOSDIC
+Viewer 1.3.001. Supply the canvas dimensions in pixels, excluding the
+toolbars and status bar. This mode uses a black background, pixel-centred
+hairlines, inclusive rectangular masks and the viewer's label placement.
+
+```python
+doc = ezkosdic.readfile("examples/plate.stp")
+doc.write_svg("client.svg", viewer_size=(1246, 785))
+```
+
+By default the text stays selectable. Install
+`python -m pip install '.[viewer]'` to draw outlines from a local TTF or
+OTF file, or a specific face in a collection. Use a zero-based face index.
+The SVG contains paths for the glyphs it uses. Check your font's embedding
+terms before sharing the output.
+
+```python
+doc.write_svg(
+    "outline.svg",
+    viewer_size=(1246, 785),
+    viewer_font=("NotoSansCJK-Regular.ttc", 1),
+)
+```
+
+The viewer mode also supports the SHX files described below. An explicit
+`font_map` entry selects live text. Otherwise SHX takes priority, followed
+by `viewer_font`, then live text. Viewer mode uses a shared proportional
+face for live labels. Use `font_map` to override it for selected source
+fonts. The outline renderer leaves complex runs and labels with missing
+glyphs to the browser. Viewer-specific attribute
+values, shared-model layer freezing and frame visibility apply only to
+this rendering. Inspect `data-viewer-hidden` groups for suppressed items.
+For example, the viewer shows the border and title block of
+`examples/layout.stp` but hides its two views because their clipping
+frames are missing from the sheet. Omit `viewer_size` to render both
+views from their camera definitions, including the dimensions and leader.
+These display rules are based on observed viewer behaviour. Other versions,
+fonts and window sizes can give different results.
+
+To reproduce a **saved KOSCAD preview**, choose `preview_window=True`
+instead. This mode draws vectors in the unrotated `!DP` rectangle of one
+translated, unscaled view. It uses the thumbnail dimensions when available
+and never copies image pixels into the SVG. A valid preview can show a
+zero-height symbol or a drawing with invalid paper extents. The sheet
+dimensions in the document stay unchanged.
+
+```python
+symbol = ezkosdic.readfile("symbol.kos", preview=True)
+symbol.write_svg("symbol.svg", preview_window=True)
+```
+
+At thumbnail resolution the renderer fits dash patterns to pixels and
+expands sparse hatches to clipped strokes. Dense hatches use SVG patterns.
+For KOSCAD 1.1 it can recover two retraced solid triangles sharing a
+rectangle's diagonal. These paths carry `data-preview-repair`. With
+`preview=False` the window still works in drawing units without pixel
+adjustments. Missing, conflicting or unsupported windows raise `ValueError`.
 
 ### Fonts and text placement
 
@@ -165,9 +265,9 @@ doc.write_dxf("strokes.dxf", font_map={"Standard": "KOSDICES.shx"})
 ```
 
 SVG embeds the used stroke paths and keeps the label as its accessible
-name. A missing glyph, missing vertical metrics or an explicit `font_map`
-entry keeps the whole label as live text. No fonts ship with the reader.
-Only the paths passed to `shx_fonts` are opened.
+name. Missing glyphs or vertical metrics trigger fallback for the whole
+label. No fonts ship with the reader. The renderer only opens font files
+passed explicitly through `shx_fonts` or `viewer_font`.
 
 The SHX option accepts one Latin shapes 1.0 file and one CP949 Korean
 BIGFONT, up to 8 MiB each. Glyphs use their own advances and vertical
@@ -205,6 +305,21 @@ Some KOSCAD 1.1 symbols store the attribute tag's width even for a short
 value. The renderer estimates the advance from half-width and full-width
 cells for the library's Dotum spacing convention. Other labels use
 their declared extent, with a correction for oversized attribute tags.
+In a saved preview window, the SHX renderer estimates pen thickness at
+the thumbnail resolution. For KOSCAD 1.1 labels with a gap of 0.3332
+times the box width, the original spelling `Dotum.ttf` is a heuristic for
+proportional advances. The common `dotum.ttf` spelling uses the cell grid.
+This distinction applies only to preview layout. Font substitution always
+ignores case. Some short drafting labels, including lane markings, use
+an estimated pitch based on cap height in this mode. This includes
+numeric attributes in `GENERAL` balloons. For compressed `STXT` and
+`WSTXT` table rows, the width factor positions the attribute value while
+the digits keep their full pitch. Some sign measurements and `SYMBTEXT`
+identifiers use a similar correction. Mixed identifiers reserve two
+half-width cells per Hangul syllable. The estimated alignment of centred
+`HS` abbreviations also applies only in this mode.
+The original authoring font and the saved preview can differ from the
+font reference in the file.
 
 ### Dimensions and leaders
 
@@ -229,6 +344,17 @@ and the dimension's editable style. Only settings shared by all dimensions
 become drawing defaults.
 CAD applications may regenerate dimension graphics on editing. This option
 does not reconstruct parametric constraints or live object associations.
+
+For a blanked arrow, box or dot, check `source.blanked`. SVG paints the
+background inside the marker. DXF puts a `WIPEOUT` immediately behind the
+outline. Round masks are polygonal, with a separate circular or elliptical
+stroke. A flattened clip that cuts a marker creates a `terminator_mask`
+fill for its visible interior, keeping clip edges out of the stroke.
+Clipping divides interiors with holes into adjacent strips where possible.
+The DXF writer converts each simple region into its own mask. Unresolved
+holes keep a white solid hatch. Readers that ignore wipeouts may
+show lines through the marker. The observed 1.1 viewer convention keeps
+these symbols as outlines.
 
 ### Clipping and layout behavior
 
@@ -266,10 +392,18 @@ to keep supported dimensions and leaders editable. LibreCAD 2.2.0.2
 uses drawing defaults for extension-line offsets when printing native
 dimensions. Keep the default graphics for the closest print match.
 
-Use SVG or native viewports when a clip edge crosses a label. A flattened
-sheet retains the complete label on partial intersection and reports
-`partial-text-clip`. An open mask is diagnosed and the enabled rectangular
-window still applies. The physical sheet edge itself limits the SVG canvas.
+When a camera cuts through a label, the flattened drawing reports
+`partial-text-clip` and stores the aperture in `source.text_clip`. In the
+IR, see `source.metadata.text_clip`. A flattened DXF or layout fallback
+keeps one editable `TEXT` in a block. Each visible region uses a reference
+to that block with its own
+[XCLIP boundary](https://help.autodesk.com/cloudhelp/2023/ENU/AutoCAD-Core/files/GUID-58C43BAA-B13F-479F-BA00-932BB75AD2C6.htm).
+A reader that ignores spatial filters can show the whole label. If no
+simple clipping polygons are available, the diagnostic records this
+and DXF keeps the full label. Use SVG or a native viewport in that case.
+
+An open mask is diagnosed and the enabled rectangular window still
+applies. The physical sheet edge itself limits the SVG canvas.
 
 ## Coordinates and export
 
@@ -324,9 +458,13 @@ ezkosdic dxf examples/plate.stp --flatten -o plate-flat.dxf
 ezkosdic drawing examples/layout.stp --space paper --sheet 80 -o sheet.json
 ezkosdic svg examples/layout.stp --font-map "Dotum=Noto Sans CJK KR" -o sheet.svg
 ezkosdic svg examples/layout.stp --viewer-text -o viewer.svg
+ezkosdic svg examples/plate.stp --viewer-size 1246x785 -o client.svg
+ezkosdic svg examples/plate.stp --viewer-size 1246x785 --viewer-font NotoSansCJK-Regular.ttc --font-index 1 -o outline.svg
 ezkosdic svg examples/plate.stp --shx-font KOSDICES.shx --shx-font KOSDICHS.shx -o strokes.svg
+ezkosdic svg symbol.kos --preview-window -o symbol.svg
 ezkosdic dxf examples/layout.stp --space layout --native-annotations -o sheet.dxf
 ezkosdic dxf examples/layout.stp --space paper --clip-tolerance 0.001 -o flat.dxf
+ezkosdic dxf examples/layout.stp --space paper --stroke-mode outline -o print.dxf
 ezkosdic stp drawing.kos -o extracted.stp
 ezkosdic preview drawing.kos -o thumb.png
 ```
@@ -341,12 +479,19 @@ output. The CLI rejects the input file as the output path. Repeat
 | Area | Current behavior |
 | --- | --- |
 | Containers | Plain Part 21 with a KOSDIC schema, or one STP member in a single-folder MSZIP cabinet. Optional trailing metadata is compared with the STEP header. |
-| Geometry | Lines, polylines, circles, arcs, ellipses, composite curves, Bézier controls and dot markers. |
+| Geometry | Lines, variable-width polylines, circles, arcs, ellipses, composite curves, Bézier controls and dot markers. |
 | Text | Korean and Latin text, attribute values, alignment, width, slant, rotation, mirroring, font substitution and optional KOSDIC stroke lettering in SVG. |
 | Fills | Closed solid boundaries, circular bulges, holes and supported line hatches. Elliptical and spline boundaries use sampled geometry with diagnostics. |
 | Annotations | Linear, angular, radial and diameter dimensions, leader and balloon graphics, structured text, terminators and associated measurements when present. |
 | Paper | View and sheet placements, title and border geometry, layer visibility, rectangular and shaped masks, physical plot size, sheet number and revision metadata. |
 | Limitations | Live text metrics, vertical text, blanked and integral symbols and sampled curves can differ between renderers. DXF skips individual literals containing line breaks. External raster content is unavailable. Open fill loops and malformed geometry are reported. Unsupported records remain accessible through the document. |
+
+Check `drawing.diagnostics` when working with legacy symbols.
+`inferred-closing-edge` indicates a KOSCAD 1.1 composite with a repeated
+first reference, a zero-length final edge and consistent width pairs.
+`trimmed-hatch` reports boundaries joined at intersections on the supplied
+curves. `joined-spline-fill` reports small gaps closed between fitted
+splines. Original Part 21 records remain available through `raw_entity()`.
 
 Input limits include 128 MiB for both the file and expanded STEP data,
 8 MiB for the header, 400,000 instances and four million preview pixels.

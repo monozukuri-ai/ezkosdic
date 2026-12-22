@@ -209,3 +209,14 @@ def test_tiny_arc_and_near_full_turn_use_distinct_svg_commands(curve, direction)
     assert a != b
     assert render_sweep(0.25).count("A") == 1
     assert render_sweep(math.tau - 2e-9).count("A") == 2
+
+
+def test_small_dashes_on_sheet_hairlines_retain_round_caps():
+    data = scene(LINE.replace("3.,4.", "300.,400.")).replace(
+        b"120.,80.", b"12000.,11000."
+    )
+    endpoints, edge = paths(dashed(data, 0.5, 1.0))
+    assert endpoints.get("stroke-linecap") == "round"
+    assert float(edge.get("stroke-width")) > 10
+    assert edge.get("stroke-dasharray") == "0.5 1"
+    assert edge.get("stroke-linecap") == "round"

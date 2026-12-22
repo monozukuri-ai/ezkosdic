@@ -58,6 +58,14 @@ def _font_pair(spec: str) -> tuple[str, str]:
     return source, target
 
 
+def _viewer_size(spec: str) -> tuple[int, int]:
+    w, _, h = spec.lower().partition("x")
+    try:
+        return int(w), int(h)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected WIDTHxHEIGHT in pixels") from exc
+
+
 def _parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(prog="ezkosdic", description=__doc__)
     cli.add_argument("--version", action="version", version=__version__)
@@ -113,6 +121,12 @@ def _parser() -> argparse.ArgumentParser:
                     help="Model, flattened paper or native paper layouts",
                 )
                 p.add_argument(
+                    "--stroke-mode",
+                    choices=["centerline", "mask", "outline"],
+                    default="centerline" if cmd == "drawing" else "mask",
+                    help="Trim wide centrelines, retain spatial filters, or outline solid widths on paper",
+                )
+                p.add_argument(
                     "--clip-tolerance",
                     type=float,
                     help="Maximum error for sampled clipping boundaries in paper units",
@@ -120,6 +134,29 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--sheet", type=int, help="Sheet instance id")
             p.add_argument("--view", type=int, help="View instance id")
         if cmd == "svg":
+            framing = p.add_mutually_exclusive_group()
+            framing.add_argument(
+                "--preview-window",
+                action="store_true",
+                help="Use the saved KOSCAD !DP viewing rectangle for vector output",
+            )
+            framing.add_argument(
+                "--viewer-size",
+                metavar="WIDTHxHEIGHT",
+                type=_viewer_size,
+                help="Fit the sheet to the KOSDIC Viewer window in pixels",
+            )
+            p.add_argument(
+                "--viewer-font",
+                type=Path,
+                metavar="FILE",
+                help="Draw character outlines from this local font with --viewer-size",
+            )
+            p.add_argument(
+                "--font-index",
+                type=int,
+                help="Zero-based face index of --viewer-font (default 0)",
+            )
             p.add_argument(
                 "--viewer-text",
                 action="store_true",
@@ -168,7 +205,7 @@ def _convert(args: argparse.Namespace) -> bytes:
     doc = readfile(
         args.input,
         strict=not args.recover,
-        preview=cmd in ("preview", "inspect"),
+        preview=cmd in ("preview", "inspect") or (cmd == "svg" and args.preview_window),
         encoding=args.encoding,
     )
     if cmd == "inspect":
@@ -190,6 +227,11 @@ def _convert(args: argparse.Namespace) -> bytes:
             font_map=dict(args.font_map or ()),
             shx_fonts=args.shx_font or (),
             viewer_text=args.viewer_text,
+            viewer_size=args.viewer_size,
+            preview_window=args.preview_window,
+            viewer_font=(args.viewer_font, args.font_index or 0)
+            if args.viewer_font is not None
+            else None,
         ).encode()
     if cmd == "drawing":
         return _json(
@@ -200,6 +242,7 @@ def _convert(args: argparse.Namespace) -> bytes:
                 space=args.space,
                 clip=not args.no_clip,
                 clip_tolerance=args.clip_tolerance,
+                stroke_mode=args.stroke_mode,
             )
         )
     opts = {
@@ -210,6 +253,7 @@ def _convert(args: argparse.Namespace) -> bytes:
         "space": args.space,
         "clip": not args.no_clip,
         "clip_tolerance": args.clip_tolerance,
+        "stroke_mode": args.stroke_mode,
     }
     result: IRResult | DXFResult
     if cmd == "ir":
@@ -237,6 +281,13 @@ def main(argv: list[str] | None = None) -> int:
             from ._shx import check_output
 
             check_output(args.output, args.shx_font)
+        if args.command == "svg":
+            if args.viewer_font is not None:
+                from ._fonts import check_viewer_output
+
+                check_viewer_output(args.output, args.viewer_font)
+            elif args.font_index is not None:
+                raise ValueError("--font-index requires --viewer-font")
         data = _convert(args)
         if args.output is None:
             sys.stdout.buffer.write(data)

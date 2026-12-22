@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import math
+from collections import defaultdict
 from typing import Any
 
 from ._layouts import _MM
+from ._width_dxf import restore_width_blocks, set_widths
 from .document import Diagnostic
 from .export import (
     DXFResult,
@@ -14,6 +16,7 @@ from .export import (
     _cad2d_ir,
     _dxf_corrections,
     _full_ellipse_turns,
+    _mask_terminator,
     _vertical_shx,
 )
 
@@ -107,6 +110,50 @@ def _flat_paper(doc: Any, sheet: dict[str, Any], diagnostics: list[Diagnostic]) 
     doc.header["$TILEMODE"] = 1
 
 
+def _spatial_filters(doc: Any, rows: list[dict[str, Any]], entities: list[Any]) -> None:
+    """Keep each partly visible label or stroke editable behind a per-occurrence spatial filter."""
+    from ezdxf.xclip import XClip
+
+    grouped: dict[str, list[tuple[Any, Any]]] = defaultdict(list)
+    for row, entity in zip(rows, entities):
+        if row["kind"] not in ("TEXT", "LWPOLYLINE", "ELLIPSE"):
+            continue
+        key = "text_clip" if row["kind"] == "TEXT" else "stroke_clip"
+        rings = row.get("source", {}).get("metadata", {}).get(key)
+        if rings:
+            if entity.dxftype() != row["kind"]:
+                raise ValueError(
+                    "DXF entity order changed while applying spatial filters"
+                )
+            grouped[entity.dxf.owner].append((entity, rings))
+    if not grouped:
+        return
+    doc.header["$XCLIPFRAME"] = 0
+    for members in grouped.values():
+        # A native dimension may already have moved this label into its
+        # graphics block. Keep both ownership and the original draw order.
+        space = members[0][0].get_layout()
+        original = list(space)
+        replacements: dict[str, list[Any]] = defaultdict(list)
+        for item, rings in members:
+            block = doc.blocks.new_anonymous_block()
+            space.move_to_layout(item, block)
+            for points in rings:
+                if not 3 <= len(points) <= 32767 or not all(
+                    len(p) == 2 and all(map(math.isfinite, p)) for p in points
+                ):
+                    kind = "text" if item.dxftype() == "TEXT" else "stroke"
+                    raise ValueError(f"Invalid {kind} clipping polygon")
+                ref = space.add_blockref(
+                    block.name, (0, 0), dxfattribs={"layer": item.dxf.layer}
+                )
+                XClip(ref).set_block_clipping_path(points)
+                replacements[item.dxf.handle].append(ref)
+        space.entity_space.clear()
+        for entity in original:
+            space.entity_space.extend(replacements.get(entity.dxf.handle, [entity]))
+
+
 def write_layouts(result: IRResult, *, native_annotations: bool) -> DXFResult:
     """Use the IR writer for primitives, then assign paper owners explicitly.
 
@@ -150,10 +197,21 @@ def write_layouts(result: IRResult, *, native_annotations: bool) -> DXFResult:
         )
     # The generic writer can round both angles of a clipped arc to the
     # same value. Restore the IR parameters before moving paper entities.
+    blanked = []
+    stretched = []
     for block, index, row in _dxf_corrections(data):
         entity = doc.blocks[block][index] if block is not None else entities[index]
         if entity.dxftype() != row["kind"]:
             raise ValueError("DXF entity order changed while restoring geometry")
+        if _mask_terminator(row):
+            blanked.append(entity)
+            continue
+        if row.get("metadata", {}).get("kosdic", {}).get("width_insert"):
+            stretched.append((row, entity))
+            continue
+        if row["kind"] == "LWPOLYLINE":
+            set_widths(entity, row)
+            continue
         if row["kind"] == "TEXT":
             # Rotation carries the baseline direction, including X flips.
             # Reflect the remaining local Y axis about that baseline.
@@ -225,6 +283,18 @@ def write_layouts(result: IRResult, *, native_annotations: bool) -> DXFResult:
             )
         diagnostics.extend(convert(doc, sections, groups))
         dimension_defaults(doc)
+    if blanked:
+        from ._annotation_dxf import mask_terminators
+
+        # The outline can now belong to paper space or to the anonymous
+        # graphics block of a native dimension. Follow its final owner.
+        mask_terminators(blanked)
+    if layouts or meta.get("space") == "paper":
+        _spatial_filters(doc, data["entities"], entities)
+    if stretched:
+        # The aperture remains in paper coordinates. Resolve any
+        # anisotropic insertion inside the filtered block.
+        restore_width_blocks(doc, stretched)
     if layouts:
         doc.layouts.set_active_layout(next(p["name"] for p in layouts if p["active"]))
         doc.header["$TILEMODE"] = 0

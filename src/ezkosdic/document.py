@@ -13,11 +13,13 @@ from typing import Literal as TypingLiteral
 from . import _core
 
 if TYPE_CHECKING:
+    from ._fonts import ViewerFont
     from ._shx import ShxFonts
     from .drawing import Drawing
     from .export import DXFResult, IRResult
 
 ParseError = _core.ParseError
+StrokeMode = TypingLiteral["centerline", "mask", "outline"]
 
 
 @dataclass(frozen=True)
@@ -201,11 +203,14 @@ class Document:
         space: TypingLiteral["model", "paper"] = "model",
         clip: bool = True,
         clip_tolerance: float | None = None,
+        stroke_mode: StrokeMode = "centerline",
     ) -> Drawing:
         """Resolve model geometry, or place all images and notes in sheet coordinates.
 
         Camera clipping applies in paper space. A view id selects all its
         placements and excludes unrelated sheets and sheet-only items.
+        Use stroke_mode="mask" to retain wide strokes with source.stroke_clip
+        or "outline" to draw solid widths as filled contours on paper.
         Angles remain in radians.
         """
         from .drawing import Drawing
@@ -221,6 +226,7 @@ class Document:
                 space == "paper",
                 clip,
                 clip_tolerance,
+                stroke_mode=stroke_mode,
             ),
             self.info,
         )
@@ -233,6 +239,7 @@ class Document:
         include_hidden: bool = False,
         clip: bool = True,
         clip_tolerance: float | None = None,
+        stroke_mode: StrokeMode = "centerline",
     ) -> Drawing:
         """Place sheet annotations and views relative to each sheet's lower left."""
         return self.to_drawing(
@@ -242,6 +249,7 @@ class Document:
             space="paper",
             clip=clip,
             clip_tolerance=clip_tolerance,
+            stroke_mode=stroke_mode,
         )
 
     def to_svg(
@@ -253,6 +261,9 @@ class Document:
         font_map: Mapping[str, str] | None = None,
         shx_fonts: ShxFonts = (),
         viewer_text: bool = False,
+        viewer_size: tuple[int, int] | None = None,
+        viewer_font: ViewerFont | None = None,
+        preview_window: bool = False,
     ) -> str:
         """Render one sheet with live text or optional KOSDIC SHX strokes.
 
@@ -261,16 +272,33 @@ class Document:
         A mapped label or one with missing stroke glyphs stays live text.
         viewer_text uses the KOSDIC Viewer's approximate TrueType layout
         for rightward live labels, including any SHX fallbacks.
+        viewer_size=(width, height) fits the sheet to a black viewer
+        window in pixels, including viewer labels and one-pixel strokes.
+        With viewer_size, viewer_font selects an outline file or a
+        (path, zero-based face index) pair for a font collection.
+        preview_window uses the KOSCAD !DP rectangle and the thumbnail
+        dimensions if available. It is independent of the bitmap content.
         """
         from ._svg import render
 
         # Mask whole curves, strokes and glyphs together in the SVG renderer.
+        if viewer_size is None:
+            drawing = self.to_paper(sheet_id=sheet_id, view_id=view_id, clip=False)
+        else:
+            from .drawing import Drawing
+
+            drawing = Drawing._from_native(
+                self._native.viewer_drawing(sheet_id, view_id), self.info
+            )
         return render(
-            self.to_paper(sheet_id=sheet_id, view_id=view_id, clip=False),
+            drawing,
             clip=clip,
             font_map=font_map,
             shx_fonts=shx_fonts,
             viewer_text=viewer_text,
+            viewer_size=viewer_size,
+            viewer_font=viewer_font,
+            preview_window=preview_window,
         )
 
     def write_svg(
@@ -283,12 +311,19 @@ class Document:
         font_map: Mapping[str, str] | None = None,
         shx_fonts: ShxFonts = (),
         viewer_text: bool = False,
+        viewer_size: tuple[int, int] | None = None,
+        viewer_font: ViewerFont | None = None,
+        preview_window: bool = False,
     ) -> None:
         """Write a stand-alone UTF-8 sheet preview."""
         if shx_fonts:
             from ._shx import check_output
 
             check_output(Path(path), shx_fonts)
+        if viewer_font is not None:
+            from ._fonts import check_viewer_output
+
+            check_viewer_output(Path(path), viewer_font)
         source = self.to_svg(
             sheet_id=sheet_id,
             view_id=view_id,
@@ -296,6 +331,9 @@ class Document:
             font_map=font_map,
             shx_fonts=shx_fonts,
             viewer_text=viewer_text,
+            viewer_size=viewer_size,
+            viewer_font=viewer_font,
+            preview_window=preview_window,
         )
         Path(path).write_text(source, encoding="utf-8")
 
@@ -309,6 +347,7 @@ class Document:
         clip: bool = True,
         font_map: Mapping[str, str] | None = None,
         clip_tolerance: float | None = None,
+        stroke_mode: StrokeMode = "mask",
         validate: bool = True,
     ) -> IRResult:
         """Export one selection to CAD 2D IR with conversion diagnostics."""
@@ -323,6 +362,7 @@ class Document:
             space=space,
             clip=clip,
             clip_tolerance=clip_tolerance,
+            stroke_mode=stroke_mode,
             font_map=font_map,
         )
 
@@ -336,6 +376,7 @@ class Document:
         clip: bool = True,
         font_map: Mapping[str, str] | None = None,
         clip_tolerance: float | None = None,
+        stroke_mode: StrokeMode = "mask",
         native_annotations: bool = False,
     ) -> DXFResult:
         """Return DXF bytes, conversion diagnostics and writer warnings."""
@@ -349,6 +390,7 @@ class Document:
             space=space,
             clip=clip,
             clip_tolerance=clip_tolerance,
+            stroke_mode=stroke_mode,
             font_map=font_map,
             native_annotations=native_annotations,
         )
@@ -364,6 +406,7 @@ class Document:
         clip: bool = True,
         font_map: Mapping[str, str] | None = None,
         clip_tolerance: float | None = None,
+        stroke_mode: StrokeMode = "mask",
         native_annotations: bool = False,
     ) -> DXFResult:
         """Write a DXF after conversion succeeds and return the same result."""
@@ -374,6 +417,7 @@ class Document:
             space=space,
             clip=clip,
             clip_tolerance=clip_tolerance,
+            stroke_mode=stroke_mode,
             font_map=font_map,
             native_annotations=native_annotations,
         )

@@ -117,6 +117,40 @@ fn color(doc: &Document, id: u64) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+/// KOSDIC 1.2 Polyline, fields 5 and 6. Each assignment can carry
+/// two named curve styles for one edge, including a bulged edge of a
+/// composite curve. Resolve by numeric suffix, not by SET iteration order.
+pub(super) fn segment_widths(doc: &Document, ids: &[u64]) -> Option<Vec<[f64; 2]>> {
+    let mut widths = Vec::new();
+    for &id in ids {
+        let assignment = doc.record(id, "PRESENTATION_STYLE_ASSIGNMENT")?;
+        for sty in assignment.ids(0) {
+            let Some(r) = doc.record(sty, "CURVE_STYLE") else {
+                continue;
+            };
+            let name = r.string(0)?.trim();
+            let (prefix, index) = name.rsplit_once(' ')?;
+            if !prefix.eq_ignore_ascii_case("curve style") {
+                return None;
+            }
+            let width = r.number(2)?;
+            if width < 0. {
+                // -1 is an inherited pen, not a geometric width.
+                return None;
+            }
+            widths.push((index.parse::<usize>().ok()?, width));
+        }
+    }
+    if widths.is_empty() || !widths.len().is_multiple_of(2) {
+        return None;
+    }
+    widths.sort_unstable_by_key(|&(index, _)| index);
+    if widths.iter().enumerate().any(|(i, &(key, _))| key != i + 1) {
+        return None;
+    }
+    Some(widths.chunks_exact(2).map(|w| [w[0].1, w[1].1]).collect())
+}
+
 impl Style {
     fn curve_style(&mut self, doc: &Document, r: &Record) {
         self.line_width = r.number(2);

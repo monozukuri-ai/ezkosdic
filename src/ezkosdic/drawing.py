@@ -111,10 +111,19 @@ class Source:
     callout_order: int | None = None
     role: str | None = None
     approximation: str | None = None
+    # Source units. Clipped edges interpolate widths at their new endpoints.
+    segment_widths: tuple[tuple[float, float], ...] = ()
+    blanked: bool = False
+    # Exterior polygons in the paper coordinates of this occurrence.
+    text_clip: tuple[tuple[XY, ...], ...] = ()
+    stroke_clip: tuple[tuple[XY, ...], ...] = ()
 
     @classmethod
     def _from_native(cls, row: dict[str, Any]) -> Source:
         row["style_ids"] = tuple(row["style_ids"])
+        row["segment_widths"] = tuple(map(tuple, row.get("segment_widths", ())))
+        for key in ("text_clip", "stroke_clip"):
+            row[key] = tuple(tuple(map(tuple, ring)) for ring in row.get(key, ()))
         row["placement_path"] = tuple(row["placement_path"])
         return cls(**row)
 

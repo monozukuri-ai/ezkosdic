@@ -11,8 +11,9 @@ from pathlib import PureWindowsPath
 from typing import Any, Literal
 
 from ._fonts import dxf_fonts, font_map_keys, substitute
-from ._ir_geometry import UnsupportedGeometry, geometry_fields
-from .document import Diagnostic, Document
+from ._ir_geometry import UnsupportedGeometry, geometry_fields, wide_polyline
+from ._widths import IDENTITY, width_frame
+from .document import Diagnostic, Document, StrokeMode
 from .drawing import Callout, Drawing, Placement, Source, Style, Text
 
 IR_VERSION = "0.3.0"
@@ -86,16 +87,42 @@ def _vertical_shx(data: dict[str, Any], row: dict[str, Any]) -> bool:
     return bool(style.get("big_font"))
 
 
+def _mask_terminator(row: dict[str, Any]) -> bool:
+    if not row.get("source", {}).get("metadata", {}).get("blanked"):
+        return False
+    # A clipped, open edge no longer bounds the original opaque area.
+    kind = row["kind"]
+    return (
+        kind == "CIRCLE"
+        or (
+            kind == "HATCH"
+            and row.get("solid")
+            and all(loop["is_outer"] for loop in row["loops"])
+        )
+        or (kind == "LWPOLYLINE" and row["closed"])
+        or (
+            kind == "ELLIPSE" and abs(row["end_param"] - row["start_param"]) == math.tau
+        )
+    )
+
+
 def _dxf_corrections(
     data: dict[str, Any],
 ) -> Iterator[tuple[str | None, int, dict[str, Any]]]:
-    """Find text flags and conic endpoints needing restoration in DXF."""
+    """Find terminators, widths, text flags and conic endpoints to restore in DXF."""
     sections: list[tuple[str | None, list[dict[str, Any]]]] = [(None, data["entities"])]
     sections.extend(
         (name, block["entities"]) for name, block in data["tables"]["blocks"].items()
     )
     for name, rows in sections:
         for index, row in enumerate(rows):
+            if _mask_terminator(row):
+                yield name, index, row
+                continue
+            if row["kind"] == "LWPOLYLINE":
+                if row.get("metadata", {}).get("kosdic", {}).get("segment_widths"):
+                    yield name, index, row
+                continue
             if row["kind"] == "TEXT":
                 meta = row.get("metadata", {}).get("kosdic", {})
                 if meta.get("mirrored") or _vertical_shx(data, row):
@@ -104,6 +131,9 @@ def _dxf_corrections(
             if row["kind"] == "ARC":
                 gap = abs(row["end_angle"] - row["start_angle"]) / 360
             elif row["kind"] == "ELLIPSE":
+                if row.get("metadata", {}).get("kosdic", {}).get("width_insert"):
+                    yield name, index, row
+                    continue
                 gap = abs(row["end_param"] - row["start_param"]) / math.tau
             else:
                 continue
@@ -151,13 +181,21 @@ def _name(raw: str, fallback: str) -> str:
 
 
 def _source(source: Source, kind: str, local: bool) -> dict[str, Any]:
-    meta = {
+    meta: dict[str, Any] = {
         "format": "kosdic",
         "model_id": source.model_id,
         "item_id": source.item_id,
         "target_id": source.target_id,
         "style_ids": list(source.style_ids),
     }
+    if any(a or b for a, b in source.segment_widths):
+        meta["segment_widths"] = [list(w) for w in source.segment_widths]
+    if source.blanked:
+        meta["blanked"] = True
+    if source.text_clip:
+        meta["text_clip"] = [[list(p) for p in ring] for ring in source.text_clip]
+    if source.stroke_clip:
+        meta["stroke_clip"] = [[list(p) for p in ring] for ring in source.stroke_clip]
     if source.callout_id is not None:
         meta.update(callout_id=source.callout_id, role=source.role)
         if not local or source.parent_placement is None:
@@ -312,13 +350,28 @@ class _Exporter:
         styles[name] = details
         return name
 
-    def items(self) -> None:
+    def items(self, *, sheet_scales: Mapping[int, float] | None = None) -> None:
         for item in self.drawing.entities:
             notes: set[str] = set()
             if item.source.approximation:
                 notes.add(item.source.approximation)
             try:
-                fields = geometry_fields(item.geometry, notes)
+                widths = item.source.segment_widths
+                if item.kind != "fill" and any(a or b for a, b in widths):
+                    sheet = item.source.sheet_id
+                    scale = (
+                        sheet_scales.get(sheet, 1.0)
+                        if sheet_scales and sheet is not None
+                        else 1.0
+                    )
+                    frame = (
+                        IDENTITY
+                        if self.blocks
+                        else width_frame(self.drawing, item, scale)
+                    )
+                    fields = wide_polyline(item.geometry, widths, frame, notes)
+                else:
+                    fields = geometry_fields(item.geometry, notes)
             except UnsupportedGeometry as exc:
                 self.issues.append(
                     Diagnostic("export-skipped", str(exc), item.entity_id)
@@ -498,13 +551,22 @@ def export_ir(
     space: Literal["model", "paper", "layout"] = "model",
     clip: bool = True,
     clip_tolerance: float | None = None,
+    stroke_mode: StrokeMode = "mask",
     font_map: Mapping[str, str] | None = None,
     validate: bool = True,
 ) -> IRResult:
     """Export a model selection, flattened sheet or native paper layouts."""
+    if stroke_mode not in ("centerline", "mask", "outline"):
+        raise ValueError("stroke_mode must be 'centerline', 'mask' or 'outline'")
+    if stroke_mode == "outline" and space != "paper":
+        raise ValueError("Stroke outlines require paper space")
     if space == "paper":
         drawing = doc.to_paper(
-            sheet_id=sheet_id, view_id=view_id, clip=clip, clip_tolerance=clip_tolerance
+            sheet_id=sheet_id,
+            view_id=view_id,
+            clip=clip,
+            clip_tolerance=clip_tolerance,
+            stroke_mode=stroke_mode,
         )
         result = _Exporter(drawing, False).run()
     elif space in ("model", "layout"):
@@ -543,7 +605,14 @@ def export_ir(
             from ._layouts import build_layouts
 
             result = build_layouts(
-                doc, drawing, sheet_id, view_id, preserve_blocks, clip, clip_tolerance
+                doc,
+                drawing,
+                sheet_id,
+                view_id,
+                preserve_blocks,
+                clip,
+                clip_tolerance,
+                stroke_mode,
             )
         else:
             result = _Exporter(drawing, preserve_blocks).run()
@@ -568,6 +637,7 @@ def export_dxf(
     space: Literal["model", "paper", "layout"] = "model",
     clip: bool = True,
     clip_tolerance: float | None = None,
+    stroke_mode: StrokeMode = "mask",
     font_map: Mapping[str, str] | None = None,
     native_annotations: bool = False,
 ) -> DXFResult:
@@ -581,6 +651,7 @@ def export_dxf(
         space=space,
         clip=clip,
         clip_tolerance=clip_tolerance,
+        stroke_mode=stroke_mode,
         font_map=font_map,
     )
     return result.to_dxf(native_annotations=native_annotations)

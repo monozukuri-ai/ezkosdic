@@ -2,7 +2,10 @@
 //! they join unambiguously, including holes and disconnected islands. For
 //! coincident edges and touching loops use a bounded polygon intersection.
 use super::*;
-use clipper2_rust::{intersect_64, FillRule, Paths64, Point64};
+use crate::drawing::Style;
+use clipper2_rust::{
+    get_bounds_path, get_bounds_paths, intersect_64, FillRule, Paths64, Point64, Rect64,
+};
 
 fn sample(edges: &[Edge], mask: &Mask, budget: &mut Budget) -> ShapeResult<Vec<Point>> {
     let mut points = vec![];
@@ -12,12 +15,49 @@ fn sample(edges: &[Edge], mask: &Mask, budget: &mut Budget) -> ShapeResult<Vec<P
     Ok(points)
 }
 
-fn intersection(
+// A DXF spatial filter accepts a single polygon with no holes. Cut the
+// even-odd region into non-overlapping strips through the interior of each
+// hole. Work on the same integer grid so neighbouring strips meet exactly.
+fn split_holes(paths: Paths64, budget: &mut Budget) -> ShapeResult<Paths64> {
+    let mut cuts = Vec::new();
+    for p in &paths {
+        // Coordinates have absolute value <= 1e14. Accumulate in i128
+        // to retain the winding of small holes far from the local origin.
+        let area = p
+            .iter()
+            .zip(p.iter().cycle().skip(1))
+            .map(|(a, b)| i128::from(a.x) * i128::from(b.y) - i128::from(a.y) * i128::from(b.x))
+            .sum::<i128>();
+        if area < 0 {
+            let b = get_bounds_path(p);
+            cuts.push((b.left + b.right) / 2);
+        }
+    }
+    if cuts.is_empty() {
+        return Ok(paths);
+    }
+    let bounds = get_bounds_paths(&paths);
+    cuts.extend([bounds.left, bounds.right]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut result = Vec::new();
+    let size = paths.iter().map(Vec::len).sum::<usize>();
+    for slab in cuts.windows(2) {
+        budget.charge(size + 4)?;
+        let rect = Rect64::new(slab[0], bounds.top, slab[1], bounds.bottom);
+        let pieces = intersect_64(&paths, &vec![rect.as_path()], FillRule::EvenOdd);
+        budget.charge(pieces.iter().map(Vec::len).sum())?;
+        result.extend(pieces);
+    }
+    Ok(result)
+}
+
+fn polygons(
     mask: &Mask,
     loops: &[Vec<Edge>],
-    id: u64,
+    separate_holes: bool,
     budget: &mut Budget,
-) -> ShapeResult<Vec<Vec<Segment>>> {
+) -> ShapeResult<Vec<Vec<Point>>> {
     let mut paths = loops
         .iter()
         .chain(mask.rings.iter())
@@ -64,24 +104,141 @@ fn intersection(
             break;
         }
     }
+    if separate_holes {
+        scaled = split_holes(scaled, budget)?;
+    }
     let mut result = vec![];
     for path in scaled {
         if path.len() < 3 {
             continue;
         }
         budget.charge(path.len())?;
-        let mut points: Vec<_> = path
-            .into_iter()
-            .map(|p| add(origin, mul([p.x as f64, p.y as f64], 1. / scale)))
-            .collect();
-        points.push(points[0]);
-        result.push(vec![Segment {
-            id,
-            geometry: Geometry::Polyline {
-                points,
-                closed: true,
+        result.push(
+            path.into_iter()
+                .map(|p| add(origin, mul([p.x as f64, p.y as f64], 1. / scale)))
+                .collect(),
+        );
+    }
+    Ok(result)
+}
+
+fn intersection(
+    mask: &Mask,
+    loops: &[Vec<Edge>],
+    id: u64,
+    budget: &mut Budget,
+) -> ShapeResult<Vec<Vec<Segment>>> {
+    Ok(polygons(mask, loops, false, budget)?
+        .into_iter()
+        .map(|points| closed_ring(id, points))
+        .collect())
+}
+
+fn closed_ring(id: u64, mut points: Vec<Point>) -> Vec<Segment> {
+    points.push(points[0]);
+    vec![Segment {
+        id,
+        geometry: Geometry::Polyline {
+            points,
+            closed: true,
+        },
+    }]
+}
+
+fn exterior(points: &[Point]) -> bool {
+    let o = points[0];
+    let area = points
+        .windows(2)
+        .map(|p| det(sub(p[0], o), sub(p[1], o)))
+        .sum::<f64>();
+    area.is_finite() && area > 0.
+}
+
+/// Use the whole camera opening, since a text extent can describe an
+/// attribute name instead of its value. A spatial filter cannot represent
+/// holes. Never turn an inner contour into a second visible island.
+pub(super) fn spatial_filter(
+    mask: &Mask,
+    view: &View,
+    budget: &mut Budget,
+) -> ShapeResult<Vec<Vec<Point>>> {
+    if let Some(rect) = view
+        .window
+        .filter(|_| view.window_clip && view.boundary.is_empty())
+    {
+        return Ok(vec![rect.to_vec()]);
+    }
+    // The spatial filter is supplementary. A very small sagitta must
+    // not invalidate an otherwise exact analytic camera or its labels.
+    if mask.edges().any(|e| e.sample_count(mask.tolerance) > 65536) {
+        return Ok(Vec::new());
+    }
+    // Intersecting a shape with itself also resolves self-intersections
+    // under the same even-odd rule as the drawing's filled geometry.
+    let paths = polygons(mask, &mask.rings[..1], true, budget)?;
+    if paths
+        .iter()
+        .any(|p| !exterior(p) || p.len() > i16::MAX as usize)
+    {
+        return Ok(Vec::new());
+    }
+    Ok(paths)
+}
+
+/// Clip the opaque interior independently of its stroked edges. A clip
+/// edge closes the mask but must never appear as a new terminator stroke.
+pub(super) fn blanked_interiors(
+    mask: &Mask,
+    item: &Item,
+    entire_outline: bool,
+    budget: &mut Budget,
+) -> ShapeResult<Vec<Item>> {
+    if !item.source.blanked {
+        return Ok(Vec::new());
+    }
+    let id = item.source.entity_id;
+    let outline = Segment {
+        id,
+        geometry: item.geometry.clone(),
+    };
+    let (edges, _) = ring(&[outline], mask.tolerance, budget)?;
+    if entire_outline && !mask.cuts_interior(&edges, budget)? {
+        return Ok(Vec::new());
+    }
+    // WIPEOUT supports a single exterior. Keep separate regions in
+    // separate items so touching strips are never classified as holes.
+    let paths = polygons(mask, &[edges], true, budget)?;
+    let positive = paths.iter().all(|p| exterior(p));
+    let mut regions: Vec<Vec<Vec<Segment>>> = Vec::new();
+    for path in paths {
+        let ring = closed_ring(id, path);
+        if !positive && !regions.is_empty() {
+            // Preserve the even-odd hatch if a hole cannot be split.
+            regions[0].push(ring);
+        } else {
+            regions.push(vec![ring]);
+        }
+    }
+    let mut result = Vec::new();
+    for loops in regions {
+        budget.emit()?;
+        let mut source = item.source.clone();
+        source.role = Some("terminator_mask");
+        source.approximation = Some("Blanked terminator interior clipped as a polygon");
+        result.push(Item {
+            source,
+            style: Style {
+                color: Some("#ffffff".into()),
+                ..Default::default()
             },
-        }]);
+            geometry: Geometry::Fill {
+                loops,
+                closed: true,
+                reordered_loops: 0,
+                pattern: None,
+                pattern_lines: vec![],
+            },
+        });
     }
     Ok(result)
 }
@@ -198,7 +355,7 @@ pub(super) fn trim(
         }
         rings.push(edges);
     }
-    if !changed {
+    if !changed && (!closed || !mask.cuts_interior(&rings.concat(), budget)?) {
         return Ok(Cut::Keep);
     }
     if !closed {
@@ -206,7 +363,7 @@ pub(super) fn trim(
         // drawable edge without adding a synthetic closing segment.
         let curves = pieces
             .into_iter()
-            .map(|p| p.edge.subcurve(p.a, p.b))
+            .map(|p| p.edge.subcurve(p.a, p.b).into())
             .collect();
         return Ok(Cut::Pieces(
             curves,
@@ -252,7 +409,8 @@ pub(super) fn trim(
             reordered_loops: *reordered_loops,
             pattern: pattern.clone(),
             pattern_lines: pattern_lines.clone(),
-        }],
+        }
+        .into()],
         note,
     ))
 }

@@ -19,6 +19,7 @@ classifiers = [
 
 [project.optional-dependencies]
 shx = ["ezdxf>=1.4,<2"]
+viewer = ["fonttools>=4.46,<5"]
 dxf = ["cad2d-ir>=0.23.1,<0.24", "ezdxf>=1.4,<2"]
 
 [dependency-groups]
@@ -27,6 +28,7 @@ dev = [
     "pytest>=8",
     "ruff>=0.11",
     "ezdxf>=1.4,<2",
+    "fonttools>=4.46,<5",
     "pillow>=10",
     "jsonschema-rs>=0.30,<1",
 ]

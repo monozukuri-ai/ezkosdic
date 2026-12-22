@@ -13,6 +13,9 @@ class NativeDocument:
     def stp(self) -> bytes: ...
     def trailer(self) -> bytes: ...
     def preview_png(self) -> bytes | None: ...
+    def viewer_drawing(
+        self, sheet_id: int | None, view_id: int | None
+    ) -> dict[str, Any]: ...
     def drawing(
         self,
         sheet_id: int | None,
@@ -23,6 +26,7 @@ class NativeDocument:
         clip: bool = ...,
         clip_tolerance: float | None = ...,
         layout: bool = ...,
+        stroke_mode: str = ...,
     ) -> dict[str, Any]: ...
 
 def inspect_bytes(

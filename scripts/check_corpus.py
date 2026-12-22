@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 import tempfile
 from collections import Counter
@@ -31,8 +32,105 @@ def match_pair(expected, actual) -> bool:
     return close(expected[0], actual[0]) and close(expected[1], actual[1])
 
 
+def check_terminator_mask(row: dict[str, Any], mask: Any, polygon=None) -> None:
+    if mask is None or mask.dxftype() != "WIPEOUT":
+        raise ValueError("Missing WIPEOUT before a blanked terminator")
+    if mask.dxf.layer != row["layer"]:
+        raise ValueError("Terminator mask is on the wrong layer")
+    path = mask.boundary_path_wcs()
+    if len(path) < 4 or not match_pair(path[0], path[-1]):
+        raise ValueError("Open or empty terminator mask")
+    if polygon is not None:
+        expected = polygon
+    elif row["kind"] == "LWPOLYLINE":
+        expected = row["vertices"]
+    else:
+        x, y = row["center"]
+        u, v = row.get("major_axis", (row.get("radius"), 0))
+        ratio = row.get("ratio", 1)
+        expected = [
+            (
+                x + u * math.cos(t) - v * ratio * math.sin(t),
+                y + v * math.cos(t) + u * ratio * math.sin(t),
+            )
+            for t in (math.tau * i / 96 for i in range(96))
+        ]
+    if len(path) != len(expected) + 1 or any(
+        not match_pair(p, q) for p, q in zip(expected, path)
+    ):
+        raise ValueError("Mask does not follow the terminator outline")
+
+
+def check_width_insert(row: dict[str, Any], ref: Any, frame: dict[str, Any]) -> None:
+    """Verify the actual block, pen and world-space endpoints after reload."""
+    if ref.dxftype() != "INSERT" or not all(
+        close(frame[key], ref.dxf.get(key, default))
+        for key, default in (("xscale", 1), ("yscale", 1), ("rotation", 0))
+    ):
+        raise ValueError("Missing polyline placement or incorrect scales")
+    (curve,) = ref.doc.blocks[ref.dxf.name]
+    if (
+        curve.dxftype() != "LWPOLYLINE"
+        or curve.dxf.layer != ref.dxf.layer
+        or curve.dxf.layer != row["layer"]
+        or curve.dxf.const_width
+        or curve.dxf.lineweight
+    ):
+        raise ValueError("Invalid wide polyline in scaled block")
+    matrix = ref.matrix44()
+    vertices = curve.get_points("xyseb")
+    widths = row["source"]["metadata"]["segment_widths"]
+    if row["kind"] == "ELLIPSE":
+        start, end = row["start_param"], row["end_param"]
+        closed = abs(end - start) == math.tau
+        if closed:
+            start, sweep = frame["start"], frame["sweep"]
+        else:
+            sweep = (
+                (end - start) % math.tau if row["ccw"] else -((start - end) % math.tau)
+            )
+        x, y = row["major_axis"]
+        u, v = row["center"]
+        ratio = row["ratio"]
+        angles = [4 * math.atan(p[4]) for p in vertices]
+        if not close(sum(angles), sweep) or curve.closed != closed:
+            raise ValueError("Elliptical bulge sweep or closure mismatch")
+        positions = []
+        a, b = widths[0]
+        widths = []
+        offset = 0.0
+        for angle in angles:
+            t = start + offset
+            positions.append(
+                (
+                    u + x * math.cos(t) - y * ratio * math.sin(t),
+                    v + y * math.cos(t) + x * ratio * math.sin(t),
+                )
+            )
+            if angle:
+                widths.append(
+                    [a + (b - a) * w / sweep for w in (offset, offset + angle)]
+                )
+            offset += angle
+    else:
+        positions = row["vertices"]
+        if curve.closed != row["closed"] or any(p[4] for p in vertices):
+            raise ValueError("Unexpected bulge or closure on a straight edge")
+    if not curve.closed:
+        widths = [*widths, [0, 0]]
+    if len(positions) != len(vertices) or len(vertices) != len(widths):
+        raise ValueError("Wrong number of transformed polyline vertices")
+    for p, w, vertex in zip(positions, widths, vertices):
+        point = matrix.transform((vertex[0], vertex[1], 0))
+        if not match_pair(p, point) or not match_pair(w, vertex[2:]):
+            raise ValueError("Transformed polyline position or pen width mismatch")
+
+
 def check_item(row: dict[str, Any], item: Any) -> None:
     """Check source IR against the DXF records including actual text and positions."""
+    if frame := row.get("metadata", {}).get("kosdic", {}).get("width_insert"):
+        check_width_insert(row, item, frame)
+        return
     kind = row["kind"]
     if item.dxftype() != kind:
         raise ValueError(f"Expected {kind}, got {item.dxftype()}")
@@ -117,6 +215,15 @@ def check_item(row: dict[str, Any], item: Any) -> None:
             for a, b in zip(row["vertices"], item.get_points("xyb"))
         ):
             raise ValueError("Polyline bulge mismatch")
+        widths = row.get("metadata", {}).get("kosdic", {}).get("segment_widths")
+        if widths:
+            expected = widths if row["closed"] else [*widths, (0, 0)]
+            if len(expected) != len(item) or not all(
+                match_pair(a, b) for a, b in zip(expected, item.get_points("se"))
+            ):
+                raise ValueError("Polyline start or end width mismatch")
+            if attrs.const_width or attrs.lineweight != 0:
+                raise ValueError("Polyline geometric width overridden by a pen")
     if kind == "HATCH":
         if (
             len(row["loops"]) != len(item.paths)
@@ -159,6 +266,7 @@ def check_item(row: dict[str, Any], item: Any) -> None:
 def check_dxf(result: ezkosdic.IRResult, path: Path) -> None:
     import ezdxf
     from cad2d_ir.fonts import style_font
+    from ezdxf.xclip import XClip
 
     document = result.document
     out = result.to_dxf()
@@ -256,12 +364,57 @@ def check_dxf(result: ezkosdic.IRResult, path: Path) -> None:
                 )
             )
     for rows, drawing in sections:
-        if len(rows) != len(drawing):
-            raise ValueError(
-                f"Entity count mismatch, expected {len(rows)}, got {len(drawing)}"
-            )
-        for row, item in zip(rows, drawing):
+        records = iter(drawing)
+        for row in rows:
+            source = row.get("source", {}).get("metadata", {})
+            if rings := source.get("text_clip") or source.get("stroke_clip"):
+                primitive = None
+                for ring in rings:
+                    ref = next(records, None)
+                    if ref is None or ref.dxftype() != "INSERT":
+                        raise ValueError("Missing clipped primitive reference")
+                    if ref.dxf.layer != row["layer"] or ref.dxf.insert.magnitude:
+                        raise ValueError("Clipped primitive layer or origin changed")
+                    clip = XClip(ref)
+                    vertices = clip.get_wcs_clipping_path().vertices
+                    if (
+                        not clip.is_clipping_enabled
+                        or clip.is_inverted_clip
+                        or clip.get_xclip_frame_policy() != 0
+                        or len(vertices) != len(ring)
+                        or not all(match_pair(p, q) for p, q in zip(ring, vertices))
+                    ):
+                        raise ValueError("Spatial filter boundary mismatch")
+                    (item,) = dxf.blocks[ref.dxf.name]
+                    if primitive is not None and item is not primitive:
+                        raise ValueError("Clipped primitive copied across islands")
+                    primitive = item
+                    check_item(row, item)
+                continue
+            blanked = source.get("blanked")
+            if (
+                blanked
+                and row["kind"] == "HATCH"
+                and all(ring["is_outer"] for ring in row["loops"])
+            ):
+                for ring in row["loops"]:
+                    check_terminator_mask(row, next(records, None), ring["vertices"])
+                continue
+            if blanked and (
+                row["kind"] == "CIRCLE"
+                or row.get("closed")
+                or (
+                    row["kind"] == "ELLIPSE"
+                    and abs(row["end_param"] - row["start_param"]) == math.tau
+                )
+            ):
+                check_terminator_mask(row, next(records, None))
+            item = next(records, None)
+            if item is None:
+                raise ValueError(f"Missing DXF entity for {row['id']}")
             check_item(row, item)
+        if next(records, None) is not None:
+            raise ValueError("Unexpected trailing DXF entities")
     audit = dxf.audit()
     if audit.errors or audit.fixes:
         raise ValueError(
@@ -338,11 +491,12 @@ def check_svg(
             counts["shx_fallback_labels"] += 1
         if label.text.isprintable() and "".join(node.itertext()) != label.text:
             raise ValueError("SVG label mismatch")
-    masks = {el.attrib["id"] for el in root.findall(".//{*}clipPath")}
-    expected = sum(
-        int(v.window_clip and v.window is not None) + bool(v.boundary)
-        for v in paper.views
-    )
+    expected = set()
+    for i, view in enumerate(paper.views):
+        if view.window_clip and view.window:
+            expected.add(f"window{i}")
+        if view.boundary:
+            expected.add(f"shape{i}")
     if units != 1.0:
         # A single-axis symbol may use rescaled SVG units and no masks.
         # Independently verify that no cut or shape boundary was lost.
@@ -355,14 +509,82 @@ def check_svg(
             or not all(e.kind == "line" for e in placed.entities)
         ):
             raise ValueError("SVG normalization lost a camera cut")
-        expected = 0
-    if len(masks) != expected:
-        raise ValueError("SVG clip path count mismatch")
-    targets = {f"url(#{key})" for key in masks}
-    for group in root.findall(".//*[@clip-path]"):
-        if group.attrib["clip-path"] not in targets:
-            raise ValueError("Broken SVG clip path reference")
+        expected.clear()
+    check_svg_clips(root, paper, expected)
     return counts
+
+
+def check_svg_clips(
+    root: ElementTree.Element, paper: ezkosdic.Drawing, cameras: set[str]
+) -> None:
+    """Check viewport masks separately from contours that trim dashed pens."""
+    pens = {
+        i: item
+        for i, item in enumerate(paper.entities)
+        if item.style.dashes and any(a or b for a, b in item.source.segment_widths)
+    }
+    declared: set[str] = set()
+    contours: dict[str, str] = {}
+    for mask in root.findall(".//{*}clipPath"):
+        name = mask.attrib["id"]
+        if name in declared:
+            raise ValueError("Duplicate SVG clip path")
+        declared.add(name)
+        if name in cameras:
+            continue
+        match = re.fullmatch(r"width([0-9]+)-([0-9]+)", name)
+        if not match or int(match[1]) not in pens:
+            raise ValueError("Unexpected SVG clip path")
+        item = pens[int(match[1])]
+        path = mask.find("{*}path")
+        if (
+            int(match[2]) >= len(item.source.segment_widths)
+            or path is None
+            or not path.get("d", "").endswith("Z")
+        ):
+            raise ValueError("Invalid SVG width contour")
+        contours[name] = str(item.entity_id)
+    if not cameras <= declared:
+        raise ValueError("Missing SVG viewport clip path")
+    for i, item in pens.items():
+        # Detect losing a tapered edge's contour and its reference together.
+        # Degenerate straight edges may be omitted and shift the part indices.
+        shape = item.geometry
+        widths = item.source.segment_widths
+        if isinstance(shape, ezkosdic.Line) and shape.start == shape.end:
+            continue
+        if isinstance(shape, ezkosdic.Polyline) and (
+            len(shape.points) != len(widths) + 1
+            or any(p == q for p, q in zip(shape.points, shape.points[1:]))
+        ):
+            continue
+        for j, (a, b) in enumerate(widths):
+            if a != b and f"width{i}-{j}" not in contours:
+                raise ValueError("Missing SVG width contour")
+
+    used = set()
+    for node in root.findall(".//*[@clip-path]"):
+        match = re.fullmatch(r"url\(#([^)]+)\)", node.attrib["clip-path"])
+        if not match or match[1] not in declared:
+            raise ValueError("Broken SVG clip path reference")
+        name = match[1]
+        if name in contours:
+            if (
+                not node.tag.endswith("}path")
+                or node.get("data-entity") != contours[name]
+            ):
+                raise ValueError("Mismatched SVG width contour")
+        elif not node.tag.endswith("}g"):
+            raise ValueError("Misplaced SVG viewport clip path")
+        used.add(name)
+    # Empty views can have declared windows without a group of visible entities.
+    if not contours.keys() <= used:
+        raise ValueError("Unused SVG width contour")
+    for i in {
+        e.source.view_index for e in paper.entities if e.source.view_index is not None
+    }:
+        if not (cameras & {f"window{i}", f"shape{i}"}) <= used:
+            raise ValueError("Unused SVG viewport clip path")
 
 
 def check_stp(doc: ezkosdic.Document) -> None:
@@ -441,7 +663,7 @@ def _check_files(
                 )
                 diagnostics.update(issue.code for issue in drawing.diagnostics)
                 if layouts or shx_fonts:
-                    paper = doc.to_paper()
+                    paper = doc.to_paper(stroke_mode="mask")
                     totals.update(
                         sheets=len(paper.sheets),
                         images=len(paper.views),
@@ -452,6 +674,14 @@ def _check_files(
                         paper_items=len(paper.entities),
                         paper_clipped=paper.clipped_count,
                         paper_outside=paper.outside_count,
+                        paper_text_filters=sum(
+                            len(e.source.text_clip)
+                            for e in paper.entities
+                            if e.kind == "text" and e.geometry.text
+                        ),
+                        paper_stroke_filters=sum(
+                            len(e.source.stroke_clip) for e in paper.entities
+                        ),
                     )
                     diagnostics.update("paper: " + d.code for d in paper.diagnostics)
                     for sheet in paper.sheets:

@@ -132,10 +132,16 @@ dxf = [
 shx = [
     { name = "ezdxf" },
 ]
+viewer = [
+    { name = "fonttools", version = "4.65.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "fonttools", version = "4.69.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
 
 [package.dev-dependencies]
 dev = [
     { name = "ezdxf" },
+    { name = "fonttools", version = "4.65.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "fonttools", version = "4.69.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "jsonschema-rs" },
     { name = "maturin" },
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -149,12 +155,14 @@ requires-dist = [
     { name = "cad2d-ir", marker = "extra == 'dxf'", specifier = ">=0.23.1,<0.24" },
     { name = "ezdxf", marker = "extra == 'dxf'", specifier = ">=1.4,<2" },
     { name = "ezdxf", marker = "extra == 'shx'", specifier = ">=1.4,<2" },
+    { name = "fonttools", marker = "extra == 'viewer'", specifier = ">=4.46,<5" },
 ]
-provides-extras = ["dxf", "shx"]
+provides-extras = ["dxf", "shx", "viewer"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "ezdxf", specifier = ">=1.4,<2" },
+    { name = "fonttools", specifier = ">=4.46,<5" },
     { name = "jsonschema-rs", specifier = ">=0.30,<1" },
     { name = "maturin", specifier = ">=1.9,<2" },
     { name = "pillow", specifier = ">=10" },

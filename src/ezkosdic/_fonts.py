@@ -4,7 +4,24 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from pathlib import PureWindowsPath
+from os import PathLike
+from pathlib import Path, PureWindowsPath
+from typing import TypeAlias
+
+ViewerFont: TypeAlias = str | PathLike[str] | tuple[str | PathLike[str], int]
+
+
+def viewer_face(spec: ViewerFont) -> tuple[Path, int]:
+    path, index = spec if isinstance(spec, tuple) else (spec, 0)
+    if type(index) is not int or index < 0:
+        raise ValueError("Expected a non-negative viewer font index")
+    return Path(path), index
+
+
+def check_viewer_output(path: Path, spec: ViewerFont) -> None:
+    if path.exists() and path.samefile(viewer_face(spec)[0]):
+        raise ValueError("The SVG output must differ from the viewer font")
+
 
 # KOSDIC 1.2, General 3.2 refers to the Dotum face of the Gulim collection.
 _COLLECTIONS = (

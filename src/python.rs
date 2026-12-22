@@ -73,7 +73,7 @@ struct NativeDocument(Document);
 
 #[pymethods]
 impl NativeDocument {
-    #[pyo3(signature = (sheet_id, view_id, include_hidden, local_coordinates, paper=false, clip=true, clip_tolerance=None,layout=false))]
+    #[pyo3(signature = (sheet_id, view_id, include_hidden, local_coordinates, paper=false, clip=true, clip_tolerance=None, layout=false, stroke_mode="centerline"))]
     #[allow(clippy::too_many_arguments)]
     fn drawing<'py>(
         &self,
@@ -86,6 +86,7 @@ impl NativeDocument {
         clip: bool,
         clip_tolerance: Option<f64>,
         layout: bool,
+        stroke_mode: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = crate::drawing::DrawingOptions {
             sheet_id,
@@ -100,8 +101,30 @@ impl NativeDocument {
             no_clip: !clip,
             clip_tolerance,
             layout,
+            stroke_mode: match stroke_mode {
+                "centerline" => crate::drawing::StrokeMode::Centerline,
+                "mask" => crate::drawing::StrokeMode::Mask,
+                "outline" => crate::drawing::StrokeMode::Outline,
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "stroke_mode must be 'centerline', 'mask' or 'outline'",
+                    ))
+                }
+            },
         };
         let drawing = py.detach(|| self.0.to_drawing(options)).map_err(error)?;
+        Ok(pythonize(py, &drawing)?)
+    }
+    #[pyo3(signature = (sheet_id, view_id))]
+    fn viewer_drawing<'py>(
+        &self,
+        py: Python<'py>,
+        sheet_id: Option<u64>,
+        view_id: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let drawing = py
+            .detach(|| self.0.to_viewer_drawing(sheet_id, view_id))
+            .map_err(error)?;
         Ok(pythonize(py, &drawing)?)
     }
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

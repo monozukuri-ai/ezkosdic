@@ -6,8 +6,10 @@ import math
 from itertools import pairwise
 from typing import Any
 
+from ._widths import normal, uniform_scale
 from .drawing import (
     XY,
+    Affine,
     Arc,
     Bezier,
     Circle,
@@ -26,10 +28,10 @@ class UnsupportedGeometry(ValueError):
     """An item cannot be represented without inventing source geometry."""
 
 
-def _ellipse(e: Ellipse) -> dict[str, Any]:
+def _principal_axes(u: XY, v: XY) -> tuple[list[float], float, float, int]:
     # Diagonalize the 2x2 Gram matrix. The source axes need not be
     # perpendicular after a rotated symbol inside a nonuniform insertion.
-    (a, b), (c, d) = e.axis_x, e.axis_y
+    (a, b), (c, d) = u, v
     phase = 0.5 * math.atan2(2 * (a * c + b * d), a * a + b * b - c * c - d * d)
     cs, sn = math.cos(phase), math.sin(phase)
     major = [a * cs + c * sn, b * cs + d * sn]
@@ -41,6 +43,11 @@ def _ellipse(e: Ellipse) -> dict[str, Any]:
     if not math.isfinite(ratio) or ratio <= 0:
         raise UnsupportedGeometry("Invalid ellipse ratio")
     sense = 1 if a * d - b * c > 0 else -1
+    return major, min(ratio, 1.0), phase, sense
+
+
+def _ellipse(e: Ellipse) -> dict[str, Any]:
+    major, ratio, phase, sense = _principal_axes(e.axis_x, e.axis_y)
     start = (sense * (e.start_param - phase)) % math.tau
     sweep = sense * e.sweep
     if abs(sweep) == math.tau:
@@ -51,7 +58,7 @@ def _ellipse(e: Ellipse) -> dict[str, Any]:
         "kind": "ELLIPSE",
         "center": list(e.center),
         "major_axis": major,
-        "ratio": min(ratio, 1.0),
+        "ratio": ratio,
         "start_param": start,
         "end_param": end,
         "ccw": sweep > 0,
@@ -189,8 +196,20 @@ def _fill(fill: Fill, notes: set[str]) -> dict[str, Any]:
                 raise UnsupportedGeometry("Fill vertex budget exceeded")
             loop.extend(vertices)
         if len(loop) < 3:
+            if (
+                len(fill.loops) > 1
+                and len(boundary) == 1
+                and isinstance(boundary[0].geometry, Polyline)
+                and boundary[0].geometry.closed
+            ):
+                # A -> B -> A has no interior, even as a hole. Preserve
+                # the surrounding valid paths in the exported hatch.
+                notes.add("Retraced fill edge with zero area omitted")
+                continue
             raise UnsupportedGeometry("Degenerate fill boundary")
         loops.append(loop)
+    if not loops:
+        raise UnsupportedGeometry("Degenerate fill boundary")
     if total * len(loops) > 5_000_000:
         raise UnsupportedGeometry("Fill nesting budget exceeded")
     paths = []
@@ -251,6 +270,131 @@ def _text(text: Text, notes: set[str]) -> dict[str, Any]:
         "halign": h[parts[1]],
         "valign": v[parts[0]],
         "oblique_deg": math.degrees(text.slant),
+    }
+
+
+def _width_insert(frame: Affine) -> dict[str, float]:
+    # Widths are invariant under a rotation or reflection of the original
+    # polyline. Factor the remaining stretch into an ordinary DXF INSERT.
+    major, ratio, _, _ = _principal_axes(frame[:2], frame[2:4])
+    scale = math.hypot(*major)
+    return {
+        "rotation": math.degrees(math.atan2(major[1], major[0])),
+        "xscale": scale,
+        "yscale": scale * ratio,
+    }
+
+
+def _wide_ellipse(e: Ellipse, frame: Affine, notes: set[str]) -> dict[str, Any]:
+    fields = _ellipse(e)
+    # Check that undoing the placement actually recovers a circle. An
+    # ellipse already present in the source has no single bulge radius.
+    a, b, c, d, _, _ = frame
+    u, v = e.axis_x, e.axis_y
+    det = a * d - b * c
+    radius = uniform_scale(
+        (
+            d * u[0] - c * u[1],
+            a * u[1] - b * u[0],
+            d * v[0] - c * v[1],
+            a * v[1] - b * v[0],
+            0,
+            0,
+        )
+    )
+    if not radius or not det:
+        notes.add("Elliptical polyline widths retained in source metadata only")
+        return fields
+    major = fields["major_axis"]
+    scale = math.hypot(*major) * abs(det) / radius
+    insert = {
+        "rotation": math.degrees(math.atan2(major[1], major[0])),
+        "xscale": scale,
+        "yscale": scale * fields["ratio"],
+    }
+    if abs(e.sweep) == math.tau:
+        # The IR normalizes a full ellipse to [0, 2π]. A taper also
+        # needs its original seam and the direction across that seam.
+        _, _, phase, sense = _principal_axes(u, v)
+        insert["start"] = sense * (e.start_param - phase)
+        insert["sweep"] = sense * e.sweep
+    fields["metadata"] = {"kosdic": {"width_insert": insert}}
+    notes.add("Elliptical polyline widths restored by a scaled block on DXF output")
+    return fields
+
+
+def wide_polyline(
+    g: Geometry,
+    widths: tuple[XY, ...],
+    frame: Affine,
+    notes: set[str],
+) -> dict[str, Any]:
+    """Preserve editable edges through the IR and DXF layout passes.
+
+    IR 0.3 accepts a bulge per vertex. Store widths in metadata in the
+    same units as the vertices, so a block applies its scale only once.
+    """
+    scale = uniform_scale(frame)
+    closed = False
+    projected = []
+    metadata: dict[str, Any] = {}
+    if isinstance(g, (Line, Polyline)):
+        points = (g.start, g.end) if isinstance(g, Line) else g.points
+        closed = isinstance(g, Polyline) and g.closed
+        vertices = [list(p) for p in (points[:-1] if closed else points)]
+        for (p, q), (start, end) in zip(pairwise(points), widths):
+            factor = scale
+            if factor is None:
+                nx, ny = normal(p, q, frame)
+                dx, dy = q[0] - p[0], q[1] - p[1]
+                length = math.hypot(dx, dy)
+                factor = abs(nx * dy - ny * dx) / length if length else 0.0
+                if (
+                    "width_insert" not in metadata
+                    and max(start, end)
+                    and abs(nx * dx + ny * dy) > 1e-10 * length * factor
+                ):
+                    metadata["width_insert"] = _width_insert(frame)
+                    notes.add(
+                        "Oblique polyline end faces projected in IR and restored on DXF output"
+                    )
+            projected.append([start * factor, end * factor])
+    elif isinstance(g, Arc) and scale is not None:
+        # Split long bulges at equal parameters, including at full turns.
+        # The width varies linearly with the angle along the source arc.
+        closed = abs(g.sweep) == math.tau
+        count = max(1, math.ceil(abs(g.sweep) / math.pi))
+        step = g.sweep / count
+        start, end = widths[0]
+        vertices = []
+        for i in range(count + int(not closed)):
+            angle = g.start_angle + step * i
+            vertex = [
+                g.center[0] + g.radius * math.cos(angle),
+                g.center[1] + g.radius * math.sin(angle),
+            ]
+            if i < count:
+                vertex.append(math.tan(step / 4))
+                projected.append(
+                    [
+                        scale * ((1 - t) * start + t * end)
+                        for t in (i / count, (i + 1) / count)
+                    ]
+                )
+            vertices.append(vertex)
+    elif isinstance(g, Ellipse):
+        return _wide_ellipse(g, frame, notes)
+    else:
+        notes.add("Elliptical polyline widths retained in source metadata only")
+        return geometry_fields(g, notes)
+    if len(vertices) < 2 or (len(vertices) == 2 and vertices[0][:2] == vertices[1][:2]):
+        raise UnsupportedGeometry("Degenerate wide polyline")
+    metadata["segment_widths"] = projected
+    return {
+        "kind": "LWPOLYLINE",
+        "vertices": vertices,
+        "closed": closed,
+        "metadata": {"kosdic": metadata},
     }
 
 

@@ -916,3 +916,140 @@ def test_collection_names_survive_dxf_style_xdata(source, filename, family):
     assert style.get_xdata("ACAD")[1].value >> 8 == 129
     original = doc.to_ir(font_map={source: "dotum.ttf"})
     assert original.document["tables"]["text_styles"]["Plain"] == {"font": "dotum.ttf"}
+
+
+@pytest.mark.parametrize("space", ["model", "paper", "layout"])
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("blocks", [False, True])
+@pytest.mark.parametrize(
+    ("symbol", "kind", "edges"),
+    [
+        ("blanked box", "LWPOLYLINE", 4),
+        ("blanked arrow", "LWPOLYLINE", 3),
+        ("blanked dot", "CIRCLE", 96),
+    ],
+)
+def test_blanked_leader_masks_follow_their_own_outline(
+    space, native, blocks, symbol, kind, edges
+):
+    doc = kos.loads(scene(LEADER.replace("open arrow", symbol)))
+    assert doc.to_drawing().entities[-1].source.blanked
+    out = doc.to_ir(space=space, preserve_blocks=blocks)
+    dx = reopen(out.to_dxf(native_annotations=native))
+    assert dx.rootdict["ACAD_WIPEOUT_VARS"].dxf.frame == 0
+    (mask,) = dx.query("WIPEOUT")
+    space_entities = list(mask.get_layout())
+    index = space_entities.index(mask)
+    if native:
+        (leader,) = dx.query("LEADER")
+        assert space_entities.index(leader) < index
+    outline = space_entities[index + 1]
+    assert outline.dxftype() == kind
+    assert mask.dxf.layer == outline.dxf.layer == "Edges"
+    assert mask.dxf.invisible == outline.dxf.invisible
+    path = mask.boundary_path_wcs()
+    assert len(path) == edges + 1 and path[0].isclose(path[-1])
+    if kind == "LWPOLYLINE":
+        for point, vertex in zip(path[:-1], outline.get_points("xy"), strict=True):
+            assert tuple(point.xy)[:2] == pytest.approx(vertex)
+    else:
+        assert all(
+            point.distance(outline.dxf.center) == pytest.approx(outline.dxf.radius)
+            for point in path
+        )
+
+
+@pytest.mark.parametrize("blocks", [False, True])
+def test_blanked_dimension_masks_are_owned_by_the_dimension_block(blocks):
+    doc = kos.loads(
+        scene(DIMENSION.replace("filled arrow", "blanked dot"), scale="1.5,1.")
+    )
+    dx = reopen(doc.to_dxf(preserve_blocks=blocks, native_annotations=True))
+    (dim,) = dx.query("DIMENSION")
+    block = dim.get_geometry_block()
+    assert len(block.query("WIPEOUT")) == len(dx.query("WIPEOUT")) == 2
+    for wipeout in block.query("WIPEOUT"):
+        outline = block[list(block).index(wipeout) + 1]
+        assert outline.dxftype() == ("CIRCLE" if blocks else "ELLIPSE")
+        if not blocks:
+            expected = outline.vertices(math.tau * i / 96 for i in range(96))
+            assert all(
+                p.isclose(q, abs_tol=1e-8)
+                for p, q in zip(wipeout.boundary_path_wcs()[:-1], expected, strict=True)
+            )
+
+
+@pytest.mark.parametrize("symbol", ["blanked dot", "blanked box", "blanked arrow"])
+def test_clipped_terminators_only_mask_inside_the_window_without_a_new_stroke(symbol):
+    data = scene(LEADER.replace("open arrow", symbol)).replace(b"120.,80.", b"15.5,25.")
+    doc = kos.loads(data)
+    drawing = doc.to_paper()
+    assert drawing.entities[-1].source.blanked
+    (area,) = drawing.of_kind("fill")
+    assert area.source.role == "terminator_mask"
+    assert len(reopen(doc.to_dxf(space="model")).query("WIPEOUT")) == 1
+    dx = reopen(doc.to_dxf(space="paper"))
+    (mask,) = dx.query("WIPEOUT")
+    assert not dx.query("HATCH")
+    path = mask.boundary_path_wcs()
+    assert max(p.x for p in path) == pytest.approx(15.5)
+    assert all(p.x <= 15.5 + 1e-8 for p in path)
+    edge = list(mask.get_layout())[-1]
+    if symbol == "blanked dot":
+        assert edge.dxftype() == "ARC"
+    else:
+        assert edge.dxftype() == "LWPOLYLINE" and not edge.closed
+
+
+@pytest.mark.parametrize(
+    ("symbol", "version"),
+    [("blanked arrow", "1.1"), ("unfilled arrow", "1.2"), ("open arrow", "1.2")],
+)
+def test_outline_only_terminators_keep_their_original_background(symbol, version):
+    data = scene(LEADER.replace("open arrow", symbol)).replace(
+        b"KOSDIC : 1.2", f"KOSDIC : {version}".encode()
+    )
+    doc = kos.loads(data)
+    assert not doc.to_drawing().entities[-1].source.blanked
+    assert not reopen(doc.to_dxf(native_annotations=True)).query("WIPEOUT")
+
+
+def test_opaque_interior_can_cover_the_whole_camera_without_a_visible_stroke():
+    shape = DISK.replace("4.);", "0.5);").replace("(5.,5.)", "(15.,15.)")
+    doc = mask(LEADER.replace("open arrow", "blanked dot"), shape=shape)
+    drawing = doc.to_paper()
+    assert [e.source.role for e in drawing.entities] == [
+        "leader_line",
+        "terminator_mask",
+    ]
+    assert drawing.outside_count == 1  # The text is outside.
+    dx = reopen(doc.to_dxf(space="paper", native_annotations=True))
+    assert [e.dxftype() for e in dx.modelspace()] == ["LEADER", "WIPEOUT"]
+    for p in dx.query("WIPEOUT")[0].boundary_path_wcs():
+        assert math.hypot(p.x - 15, p.y - 15) == pytest.approx(0.5, abs=0.0002)
+
+
+def test_concave_camera_splits_the_mask_and_keeps_analytic_boundary_arcs():
+    # Intersect a circular terminator at (15, 15) with a vertical notch.
+    shape = (
+        NOTCH.replace("10.", "20.")
+        .replace("7.,", "15.25,")
+        .replace("3.,", "14.75,")
+        .replace(",3.)", ",12.)")
+    )
+    doc = mask(LEADER.replace("open arrow", "blanked dot"), shape=shape)
+    dx = reopen(doc.to_dxf(space="paper"))
+    assert [e.dxftype() for e in dx.modelspace()] == [
+        "LWPOLYLINE",
+        "WIPEOUT",
+        "WIPEOUT",
+        "ARC",
+        "ARC",
+    ]
+    left, right = sorted(
+        (m.boundary_path_wcs() for m in dx.query("WIPEOUT")),
+        key=lambda ring: min(p.x for p in ring),
+    )
+    assert max(p.x for p in left) == pytest.approx(14.75)
+    assert min(p.x for p in right) == pytest.approx(15.25)
+    assert all(edge.dxf.radius == 1.25 for edge in dx.query("ARC"))

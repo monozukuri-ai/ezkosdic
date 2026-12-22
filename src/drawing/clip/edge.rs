@@ -113,7 +113,7 @@ impl Edge {
         }
     }
 
-    fn param(self, p: Point) -> Option<f64> {
+    pub(super) fn param(self, p: Point) -> Option<f64> {
         match self {
             Self::Line(a, b) => {
                 let d = sub(b, a);
@@ -293,13 +293,8 @@ impl Edge {
         }
     }
 
-    pub(super) fn flatten(
-        self,
-        tol: f64,
-        budget: &mut Budget,
-        points: &mut Vec<Point>,
-    ) -> ShapeResult<()> {
-        let count = match self {
+    pub(super) fn sample_count(self, tol: f64) -> usize {
+        match self {
             Self::Line(..) => 1,
             Self::Conic { frame, sweep, .. } => {
                 let r = length(frame.x()).hypot(length(frame.y()));
@@ -308,7 +303,16 @@ impl Edge {
                     .ceil()
                     .max((sweep.abs() / (PI / 4.)).ceil()) as usize
             }
-        };
+        }
+    }
+
+    pub(super) fn flatten(
+        self,
+        tol: f64,
+        budget: &mut Budget,
+        points: &mut Vec<Point>,
+    ) -> ShapeResult<()> {
+        let count = self.sample_count(tol);
         if count > 65536 {
             return Err(Problem::Limit);
         }

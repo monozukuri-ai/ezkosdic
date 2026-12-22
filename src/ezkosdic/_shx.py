@@ -65,7 +65,12 @@ class Glyph:
 
 
 def _glyph(
-    codes: Sequence[int], height: int, shear: float, stacked: bool
+    codes: Sequence[int],
+    height: int,
+    shear: float,
+    stacked: bool,
+    screen: bool = False,
+    xscale: float = 1.0,
 ) -> Glyph | None:
     from ezdxf.fonts import shapefile
     from ezdxf.math import Matrix44
@@ -82,11 +87,16 @@ def _glyph(
         raise ValueError("Invalid SHX glyph length")
     # Vertical SHX instructions (code 14) change both the glyph origin
     # and the next pen position. A horizontal-only font cannot supply these.
-    glyph = shapefile.render_shapes([-1], lookup, stacked=stacked)
+    if screen:
+        from ._shx_screen import screen_glyph
+
+        glyph = screen_glyph(lookup, stacked)
+    else:
+        glyph = shapefile.render_shapes([-1], lookup, stacked=stacked)
     along, across = (
         (-glyph.end.y, glyph.end.x) if stacked else (glyph.end.x, glyph.end.y)
     )
-    advance = along / height
+    advance = along / height * (1 if stacked else xscale)
     if (
         not math.isfinite(advance)
         or advance <= 0
@@ -97,7 +107,7 @@ def _glyph(
         return Glyph("", advance, advance)
 
     def xy(p: Any) -> str:
-        x, y = p.x / height, p.y / height
+        x, y = p.x / height * xscale, p.y / height
         if not math.isfinite(x) or not math.isfinite(y):
             raise ValueError("Non-finite SHX glyph coordinate")
         return f"{x:.9g} {y:.9g}"
@@ -115,7 +125,7 @@ def _glyph(
     bounds = bbox(ink.sub_paths())
     if not bounds.has_data:
         return None
-    ink_end = -bounds.extmin.y if stacked else bounds.extmax.x
+    ink_end = -bounds.extmin.y if stacked else bounds.extmax.x * xscale
     path = ["M" + xy(glyph.start)]
     for cmd in commands:
         if isinstance(cmd, MoveTo):
@@ -132,14 +142,15 @@ def _glyph(
 class StrokeFonts:
     """Load at most one Latin SHX and one Korean BIGFONT for a single output."""
 
-    def __init__(self, files: ShxFonts):
+    def __init__(self, files: ShxFonts, *, screen: bool = False):
         try:
             from ezdxf.fonts import shapefile
         except ImportError as exc:
             raise ImportError("Install ezkosdic[shx] for SHX lettering") from exc
         self._latin: dict[int, Sequence[int]] = {}
         self._korean: dict[int, bytes] = {}
-        self._cache: dict[tuple[str, float, bool], Glyph | None] = {}
+        self._screen = screen
+        self._cache: dict[tuple[str, float, bool, float], Glyph | None] = {}
         for filename in _paths(files):
             with Path(filename).open("rb") as f:
                 data = f.read(_MAX_BYTES + 1)
@@ -169,11 +180,20 @@ class StrokeFonts:
                     f"Invalid or unsupported SHX file {filename}: {exc}"
                 ) from exc
 
-    def _read(self, char: str, shear: float, stacked: bool) -> Glyph | None:
+    def _read(
+        self, char: str, shear: float, stacked: bool, xscale: float
+    ) -> Glyph | None:
         from ezdxf.fonts import shapefile
 
         if char.isascii() and ord(char) in self._latin:
-            return _glyph(self._latin[ord(char)], self._height, shear, stacked)
+            return _glyph(
+                self._latin[ord(char)],
+                self._height,
+                shear,
+                stacked,
+                self._screen,
+                xscale,
+            )
         try:
             code = int.from_bytes(char.encode("cp949"), "big")
         except UnicodeEncodeError:
@@ -181,17 +201,22 @@ class StrokeFonts:
         if code not in self._korean:
             return None
         _, codes = shapefile.parse_shx_data_record(self._korean[code])
-        return _glyph(codes, self._k_height, shear, stacked)
+        return _glyph(codes, self._k_height, shear, stacked, self._screen, xscale)
 
     def get(
-        self, char: str, shear: float = 0.0, *, stacked: bool = False
+        self,
+        char: str,
+        shear: float = 0.0,
+        *,
+        stacked: bool = False,
+        xscale: float = 1.0,
     ) -> Glyph | None:
         from ezdxf.fonts import shapefile
 
-        key = (char, shear, stacked)
+        key = (char, shear, stacked, xscale)
         if key not in self._cache:
             try:
-                self._cache[key] = self._read(char, shear, stacked)
+                self._cache[key] = self._read(char, shear, stacked, xscale)
             except (
                 ArithmeticError,
                 IndexError,

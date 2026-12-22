@@ -16,6 +16,7 @@ struct AnnotationContext {
     order: usize,
     layer: String,
     role: &'static str,
+    blanked: bool,
     approximation: Option<&'static str>,
     split_flags: Option<[bool; 2]>,
 }
@@ -56,6 +57,7 @@ struct Builder<'a> {
     doc: &'a Document,
     layers: Layers,
     options: DrawingOptions,
+    viewer: bool,
     drawing: Drawing,
     budget: Budget,
     active: HashSet<u64>,
@@ -127,7 +129,7 @@ fn definition(doc: &Document, id: u64) -> Option<&Record> {
         .find_map(|name| doc.record(id, name).filter(|r| r.list(1).is_some()))
 }
 
-pub(super) fn build(doc: &Document, options: DrawingOptions) -> Result<Drawing> {
+pub(super) fn build(doc: &Document, options: DrawingOptions, viewer: bool) -> Result<Drawing> {
     let mut seen = HashSet::new();
     let definitions = REPRESENTATIONS
         .into_iter()
@@ -160,6 +162,7 @@ pub(super) fn build(doc: &Document, options: DrawingOptions) -> Result<Drawing> 
         doc,
         layers: Layers::new(doc),
         options,
+        viewer,
         drawing,
         budget: Budget::default(),
         active: HashSet::new(),
@@ -178,11 +181,20 @@ pub(super) fn build(doc: &Document, options: DrawingOptions) -> Result<Drawing> 
         if builder.drawing.sheets.is_empty() {
             return Err(Error::Data("Paper space requires a drawing sheet".into()));
         }
+        if options.stroke_mode == super::StrokeMode::Outline {
+            super::clip::outline_strokes(
+                &mut builder.drawing,
+                &mut builder.budget,
+                options.clip_tolerance,
+            )
+            .map_err(|_| Error::Limit("stroke outline work or output geometry"))?;
+        }
         if !options.no_clip {
             super::clip::apply(
                 &mut builder.drawing,
                 &mut builder.budget,
                 options.clip_tolerance,
+                options.stroke_mode != super::StrokeMode::Centerline,
             )
             .map_err(|_| Error::Limit("clipping work or output geometry"))?;
         }
@@ -332,14 +344,14 @@ impl Builder<'_> {
                                 };
                                 overlay.transform = local.then(context.transform);
                             }
-                            if let Err(e) = self.item(entry, &overlay) {
+                            if let Err(e) = self.item(entry, &overlay, 0) {
                                 self.failed(entry, e)?;
                             }
                         }
                     }
                 } else if self.options.view_id.is_none() {
                     // Paper-space annotations stay separate from model coordinates.
-                    if let Err(e) = self.item(item, &context) {
+                    if let Err(e) = self.item(item, &context, 0) {
                         self.failed(item, e)?;
                     }
                 }
@@ -535,12 +547,12 @@ impl Builder<'_> {
         if self.checked.insert(model) {
             self.check_model(model, record)?;
         }
-        for value in items {
+        for (position, value) in items.iter().enumerate() {
             let Some(id) = value.reference() else {
                 self.failed(model, Invalid("Invalid model item"))?;
                 continue;
             };
-            if let Err(e) = self.item(id, context) {
+            if let Err(e) = self.item(id, context, position) {
                 self.failed(id, e)?;
             }
         }
@@ -652,7 +664,14 @@ impl Builder<'_> {
                 continue;
             }
             self.budget.emit()?;
-            match text::resolve(self.doc, child.id, transform, style, None, None) {
+            match text::resolve(
+                self.doc,
+                child.id,
+                transform,
+                style,
+                None,
+                text::Label::Literal,
+            ) {
                 Ok(literal) => self.drawing.entities.push(Item {
                     source: part,
                     style: style.clone(),
@@ -665,7 +684,7 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn item(&mut self, item_id: u64, context: &Context<'_>) -> ShapeResult<()> {
+    fn item(&mut self, item_id: u64, context: &Context<'_>, position: usize) -> ShapeResult<()> {
         let doc = self.doc;
         let entity = doc.entity(item_id).ok_or(Invalid("Missing model item"))?;
         let (target_id, style_ids, name) =
@@ -725,7 +744,11 @@ impl Builder<'_> {
             None
         };
         // A hidden attribute still has a place in its insertion's value list.
-        let value_override = attribute.as_ref().and_then(|a| context.attributes?.next(a));
+        let label = text::label(
+            attribute.as_ref(),
+            context.attributes,
+            self.viewer.then_some(position),
+        );
         let visible = context.visible
             && attribute.as_ref().is_none_or(|a| a.visible)
             && !self.layers.hidden.contains(&item_id)
@@ -759,9 +782,13 @@ impl Builder<'_> {
                 .to_owned(),
             visible,
             style_ids,
+            segment_widths: Vec::new(),
             callout_id: context.annotation.as_ref().map(|p| p.id),
             callout_order: context.annotation.as_ref().map(|p| p.order),
             role: context.annotation.as_ref().map(|p| p.role),
+            blanked: context.annotation.as_ref().is_some_and(|p| p.blanked),
+            text_clip: Vec::new(),
+            stroke_clip: Vec::new(),
             approximation: context.annotation.as_ref().and_then(|p| p.approximation),
         };
         let transform = if self.options.local_coordinates {
@@ -784,15 +811,16 @@ impl Builder<'_> {
                 .count()
                 == 1;
             for part in &group.parts {
+                let blanked = doc.info.version.as_deref() != Some("1.1")
+                    && matches!(
+                        part.symbol.as_deref(),
+                        Some("blanked arrow" | "blanked box" | "blanked dot")
+                    );
                 let approximation = match part.symbol.as_deref() {
                     Some("integral symbol") => {
                         Some("Integral terminator fitted with two tangent arcs")
                     }
-                    Some("blanked arrow" | "blanked box" | "blanked dot")
-                        if doc.info.version.as_deref() != Some("1.1") =>
-                    {
-                        Some("Blanked terminator drawn as an outline")
-                    }
+                    _ if blanked => Some("Blanked terminator represented by its boundary"),
                     _ => None,
                 };
                 member_context.annotation = Some(AnnotationContext {
@@ -800,6 +828,7 @@ impl Builder<'_> {
                     order: group.source.order,
                     layer: group.source.layer.clone(),
                     role: part.role,
+                    blanked,
                     approximation,
                     split_flags: if part.role == "dimension_line"
                         && part.flags.len() == 2
@@ -812,7 +841,7 @@ impl Builder<'_> {
                     },
                 });
                 member_context.visible = visible && part.enabled;
-                if let Err(problem) = self.item(part.id, &member_context) {
+                if let Err(problem) = self.item(part.id, &member_context, position) {
                     self.failed(part.id, problem)?;
                 }
             }
@@ -825,12 +854,7 @@ impl Builder<'_> {
         let geometry = if is_text {
             self.budget.emit()?;
             Geometry::Text(Box::new(text::resolve(
-                doc,
-                target_id,
-                transform,
-                &style,
-                attribute,
-                value_override,
+                doc, target_id, transform, &style, attribute, label,
             )?))
         } else if let Some((map_id, location)) = mapping {
             let (origin, definition_id) = doc
@@ -873,7 +897,7 @@ impl Builder<'_> {
                     .record("MAPPED_ITEM")
                     .map_or("", |r| named(doc, target_id, r));
                 self.budget.charge(raw.len())?;
-                Some(text::attribute_values(raw))
+                Some(text::attribute_values(raw, self.viewer))
             } else {
                 None
             };
@@ -892,34 +916,6 @@ impl Builder<'_> {
             };
             return self.walk(&next);
         } else if let Some(fill) = target.record("ANNOTATION_FILL_AREA") {
-            let mut loops = vec![];
-            let mut closed = true;
-            let mut reordered_loops = 0;
-            for value in fill.list(1).ok_or(Invalid("Missing fill boundaries"))? {
-                let id = value.reference().ok_or(Invalid("Invalid fill boundary"))?;
-                let mut segments = Curves {
-                    partial: None,
-                    doc,
-                    transform,
-                    budget: &mut self.budget,
-                }
-                .collect(id)?;
-                let (ok, reordered) = super::curves::join_boundary(&mut segments);
-                closed &= ok;
-                reordered_loops += usize::from(reordered);
-                loops.push(segments);
-            }
-            if loops.is_empty() {
-                return Err(Invalid("Empty fill"));
-            }
-            self.budget.emit()?;
-            if !closed {
-                self.warn(
-                    "open-fill",
-                    Some(target_id),
-                    "One or more fill boundaries do not join. No closing edge was invented",
-                )?;
-            }
             let pattern_lines = style
                 .hatch_ids
                 .iter()
@@ -932,10 +928,39 @@ impl Builder<'_> {
                     "Incomplete hatch pattern. Keeping only the boundaries",
                 )?;
             }
+            self.budget.emit()?;
+            let boundaries = super::fill::boundaries(
+                doc,
+                fill,
+                transform,
+                pattern_lines
+                    .as_ref()
+                    .is_some_and(|lines| !lines.is_empty()),
+                &mut self.budget,
+            )?;
+            if boundaries.trimmed {
+                self.warn(
+                    "trimmed-hatch",
+                    Some(target_id),
+                    "Hatch edges trimmed to a single cycle on the source curves",
+                )?;
+            }
+            if boundaries.fitted {
+                let note = "Continuous spline ends joined within one part per million of the control bounds";
+                source.approximation = Some(note);
+                self.warn("joined-spline-fill", Some(target_id), note)?;
+            }
+            if !boundaries.closed {
+                self.warn(
+                    "open-fill",
+                    Some(target_id),
+                    "One or more fill boundaries do not join. No closing edge was invented",
+                )?;
+            }
             Geometry::Fill {
-                loops,
-                closed,
-                reordered_loops,
+                loops: boundaries.loops,
+                closed: boundaries.closed,
+                reordered_loops: boundaries.reordered,
                 pattern: style.fill_pattern.clone(),
                 pattern_lines: pattern_lines.unwrap_or_default(),
             }
@@ -977,13 +1002,15 @@ impl Builder<'_> {
             Geometry::Point { position }
         } else {
             let mut skipped = Vec::new();
-            let segments = Curves {
+            let closures = self.budget.closures;
+            let mut segments = Curves {
                 partial: Some(&mut skipped),
                 doc,
                 transform,
                 budget: &mut self.budget,
             }
             .collect(target_id)?;
+            let complete = skipped.is_empty();
             for (bad_id, problem) in skipped {
                 self.failed(bad_id, problem)?;
             }
@@ -992,7 +1019,60 @@ impl Builder<'_> {
                 .as_ref()
                 .and_then(|a| a.split_flags)
                 .filter(|_| segments.len() == 2);
+            let widths = if complete
+                && (target.record("POLYLINE").is_some()
+                    || target.record("COMPOSITE_CURVE").is_some())
+                && segments.iter().all(|segment| {
+                    matches!(
+                        segment.geometry,
+                        Geometry::Line { .. }
+                            | Geometry::Polyline { .. }
+                            | Geometry::Arc { .. }
+                            | Geometry::Ellipse { .. }
+                    )
+                }) {
+                super::style::segment_widths(doc, &source.style_ids)
+            } else {
+                None
+            };
+            let closing = widths
+                .as_deref()
+                .and_then(|w| super::curves::closing_edge(doc, target_id, &mut segments, w));
+            let closure_note =
+                "Recovered the closing edge from a KOSCAD 1.1 repeated first reference";
+            if let Some(id) = closing {
+                self.budget.closures += 1;
+                self.warn("inferred-closing-edge", Some(id), closure_note)?;
+            }
+            // A single polyline carries the whole list. In a composite
+            // each emitted edge has its own pair. Do not guess a mapping
+            // if edges were missing, nested or otherwise inconsistent.
+            let edge_count = |g: &Geometry| match g {
+                Geometry::Polyline { points, .. } => points.len() - 1,
+                _ => 1,
+            };
+            let widths = widths.and_then(|mut w| {
+                let count = segments
+                    .iter()
+                    .map(|s| edge_count(&s.geometry))
+                    .sum::<usize>();
+                // A repeated closing reference can carry a redundant
+                // width pair. Only the constant-width case is unambiguous.
+                if w.len() == count + self.budget.closures - closures
+                    && w.iter().flatten().all(|v| *v == w[0][0])
+                {
+                    w.truncate(count);
+                }
+                (w.len() == count).then_some(w)
+            });
+            let closing_index = closing.map(|_| segments.len() - 1);
+            let mut at = 0;
             for (i, segment) in segments.into_iter().enumerate() {
+                if let Some(w) = &widths {
+                    let end = at + edge_count(&segment.geometry);
+                    source.segment_widths = w[at..end].to_vec();
+                    at = end;
+                }
                 source.visible = visible;
                 if flags.is_some_and(|flags| !flags[i]) {
                     self.drawing.hidden_count += 1;
@@ -1002,6 +1082,9 @@ impl Builder<'_> {
                     source.visible = false;
                 }
                 source.entity_id = segment.id;
+                if closing_index == Some(i) {
+                    source.approximation = Some(closure_note);
+                }
                 self.drawing.entities.push(Item {
                     source: source.clone(),
                     style: style.clone(),
