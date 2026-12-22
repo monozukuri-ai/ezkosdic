@@ -18,6 +18,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+shx = ["ezdxf>=1.4,<2"]
 dxf = ["cad2d-ir>=0.23.1,<0.24", "ezdxf>=1.4,<2"]
 
 [dependency-groups]

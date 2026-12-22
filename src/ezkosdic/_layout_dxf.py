@@ -12,8 +12,9 @@ from .export import (
     DXFResult,
     IRResult,
     _cad2d_ir,
-    _close_parameters,
+    _dxf_corrections,
     _full_ellipse_turns,
+    _vertical_shx,
 )
 
 
@@ -149,10 +150,19 @@ def write_layouts(result: IRResult, *, native_annotations: bool) -> DXFResult:
         )
     # The generic writer can round both angles of a clipped arc to the
     # same value. Restore the IR parameters before moving paper entities.
-    for block, index, row in _close_parameters(data):
+    for block, index, row in _dxf_corrections(data):
         entity = doc.blocks[block][index] if block is not None else entities[index]
         if entity.dxftype() != row["kind"]:
-            raise ValueError("DXF entity order changed while restoring conic limits")
+            raise ValueError("DXF entity order changed while restoring geometry")
+        if row["kind"] == "TEXT":
+            # Rotation carries the baseline direction, including X flips.
+            # Reflect the remaining local Y axis about that baseline.
+            if row["metadata"]["kosdic"].get("mirrored"):
+                entity.dxf.text_generation_flag = 4
+            if _vertical_shx(data, row):
+                # STYLE group 70, independent of TEXT generation flags.
+                doc.styles.get(entity.dxf.style).dxf.flags |= 4
+            continue
         first, last = (
             ("start_angle", "end_angle")
             if row["kind"] == "ARC"

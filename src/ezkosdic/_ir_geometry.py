@@ -233,12 +233,12 @@ def _text(text: Text, notes: set[str]) -> dict[str, Any]:
     if len(parts) != 2 or parts[0] not in v or parts[1] not in h:
         notes.add("Unrecognized text alignment placed at baseline left")
         parts = ["baseline", "left"]
-    if (
-        text.path != "right"
-        or text.mirrored
-        or text.mirror_direction not in (None, (0.0, 0.0))
-    ):
-        notes.add("Text direction or mirroring not represented by IR TEXT")
+    if text.path != "right":
+        notes.add("Text direction not represented by IR TEXT")
+    if text.mirrored:
+        notes.add("Reflection recorded in IR metadata and restored on DXF output")
+    if text.mirror_direction and any(x not in (0, 1) for x in text.mirror_direction):
+        notes.add("Unrecognized text mirror direction")
     if "\n" in text.text or "\r" in text.text:
         raise UnsupportedGeometry("Multiline text needs explicit paragraph layout")
     return {

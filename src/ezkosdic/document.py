@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from os import PathLike
@@ -13,6 +13,7 @@ from typing import Literal as TypingLiteral
 from . import _core
 
 if TYPE_CHECKING:
+    from ._shx import ShxFonts
     from .drawing import Drawing
     from .export import DXFResult, IRResult
 
@@ -249,13 +250,27 @@ class Document:
         sheet_id: int | None = None,
         view_id: int | None = None,
         clip: bool = True,
+        font_map: Mapping[str, str] | None = None,
+        shx_fonts: ShxFonts = (),
+        viewer_text: bool = False,
     ) -> str:
-        """Return a stand-alone sheet preview with camera masks and live text."""
+        """Render one sheet with live text or optional KOSDIC SHX strokes.
+
+        font_map selects local CSS families by source font name. shx_fonts
+        accepts one font path or a sequence of Latin and Korean font paths.
+        A mapped label or one with missing stroke glyphs stays live text.
+        viewer_text uses the KOSDIC Viewer's approximate TrueType layout
+        for rightward live labels, including any SHX fallbacks.
+        """
         from ._svg import render
 
         # Mask whole curves, strokes and glyphs together in the SVG renderer.
         return render(
-            self.to_paper(sheet_id=sheet_id, view_id=view_id, clip=False), clip=clip
+            self.to_paper(sheet_id=sheet_id, view_id=view_id, clip=False),
+            clip=clip,
+            font_map=font_map,
+            shx_fonts=shx_fonts,
+            viewer_text=viewer_text,
         )
 
     def write_svg(
@@ -265,9 +280,23 @@ class Document:
         sheet_id: int | None = None,
         view_id: int | None = None,
         clip: bool = True,
+        font_map: Mapping[str, str] | None = None,
+        shx_fonts: ShxFonts = (),
+        viewer_text: bool = False,
     ) -> None:
         """Write a stand-alone UTF-8 sheet preview."""
-        source = self.to_svg(sheet_id=sheet_id, view_id=view_id, clip=clip)
+        if shx_fonts:
+            from ._shx import check_output
+
+            check_output(Path(path), shx_fonts)
+        source = self.to_svg(
+            sheet_id=sheet_id,
+            view_id=view_id,
+            clip=clip,
+            font_map=font_map,
+            shx_fonts=shx_fonts,
+            viewer_text=viewer_text,
+        )
         Path(path).write_text(source, encoding="utf-8")
 
     def to_ir(
@@ -278,6 +307,7 @@ class Document:
         preserve_blocks: bool = True,
         space: TypingLiteral["model", "paper", "layout"] = "model",
         clip: bool = True,
+        font_map: Mapping[str, str] | None = None,
         clip_tolerance: float | None = None,
         validate: bool = True,
     ) -> IRResult:
@@ -293,6 +323,7 @@ class Document:
             space=space,
             clip=clip,
             clip_tolerance=clip_tolerance,
+            font_map=font_map,
         )
 
     def to_dxf(
@@ -303,6 +334,7 @@ class Document:
         preserve_blocks: bool = True,
         space: TypingLiteral["model", "paper", "layout"] = "model",
         clip: bool = True,
+        font_map: Mapping[str, str] | None = None,
         clip_tolerance: float | None = None,
         native_annotations: bool = False,
     ) -> DXFResult:
@@ -317,6 +349,7 @@ class Document:
             space=space,
             clip=clip,
             clip_tolerance=clip_tolerance,
+            font_map=font_map,
             native_annotations=native_annotations,
         )
 
@@ -329,6 +362,7 @@ class Document:
         preserve_blocks: bool = True,
         space: TypingLiteral["model", "paper", "layout"] = "model",
         clip: bool = True,
+        font_map: Mapping[str, str] | None = None,
         clip_tolerance: float | None = None,
         native_annotations: bool = False,
     ) -> DXFResult:
@@ -340,6 +374,7 @@ class Document:
             space=space,
             clip=clip,
             clip_tolerance=clip_tolerance,
+            font_map=font_map,
             native_annotations=native_annotations,
         )
         Path(path).write_bytes(result.data)

@@ -21,7 +21,8 @@ struct AnnotationContext {
 }
 
 #[derive(Clone)]
-struct Context {
+struct Context<'a> {
+    attributes: Option<&'a text::AttributeValues<'a>>,
     annotation: Option<AnnotationContext>,
     sheet: Option<u64>,
     view: Option<u64>,
@@ -33,10 +34,11 @@ struct Context {
     visible: bool,
     style: Style,
 }
-impl Context {
+impl Context<'_> {
     fn root(sheet: Option<u64>, view: Option<u64>, model: Option<u64>) -> Self {
         Self {
             annotation: None,
+            attributes: None,
             sheet,
             view,
             view_index: None,
@@ -206,7 +208,7 @@ impl Builder<'_> {
             Unsupported(m) => ("unsupported-item", m),
             Problem::Cycle => (
                 "cyclic-reference",
-                "Cycle on the current placement or curve path",
+                "Cycle on the current placement, curve or text path",
             ),
             Problem::Limit => return Err(Problem::Limit),
         };
@@ -518,7 +520,7 @@ impl Builder<'_> {
         self.walk(&context)
     }
 
-    fn walk(&mut self, context: &Context) -> ShapeResult<()> {
+    fn walk(&mut self, context: &Context<'_>) -> ShapeResult<()> {
         let model = context.model.ok_or(Invalid("Missing model id"))?;
         if self.active.contains(&model) {
             return Err(Problem::Cycle);
@@ -608,7 +610,62 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn item(&mut self, item_id: u64, context: &Context) -> ShapeResult<()> {
+    // KOSDIC 1.2 Multi_text_string. Each literal carries its own location,
+    // direction, font and extent. The enclosing extent is not a line pitch.
+    fn collected_text(
+        &mut self,
+        members: &[Value],
+        source: &Source,
+        style: &Style,
+        transform: Transform,
+    ) -> ShapeResult<()> {
+        let id = source.entity_id;
+        if members.is_empty() {
+            return Err(Invalid("Missing composite text members"));
+        }
+        if self.active.len() >= MAX_DEPTH {
+            return Err(Problem::Limit);
+        }
+        if !self.active.insert(id) {
+            return Err(Problem::Cycle);
+        }
+        self.budget.charge(members.len())?;
+        for value in members {
+            let Some(child) = value.reference().and_then(|i| self.doc.entity(i)) else {
+                self.failed(id, Invalid("Invalid composite text member"))?;
+                continue;
+            };
+            let mut part = source.clone();
+            part.entity_id = child.id;
+            part.order = self.budget.emitted;
+            if self.layers.hidden.contains(&child.id) {
+                self.drawing.hidden_count += 1;
+                if !self.options.include_hidden {
+                    continue;
+                }
+                part.visible = false;
+            }
+            if let Some(nested) = text::collected(child) {
+                if let Err(problem) = self.collected_text(nested, &part, style, transform) {
+                    self.failed(child.id, problem)?;
+                }
+                continue;
+            }
+            self.budget.emit()?;
+            match text::resolve(self.doc, child.id, transform, style, None, None) {
+                Ok(literal) => self.drawing.entities.push(Item {
+                    source: part,
+                    style: style.clone(),
+                    geometry: Geometry::Text(Box::new(literal)),
+                }),
+                Err(problem) => self.failed(child.id, problem)?,
+            }
+        }
+        self.active.remove(&id);
+        Ok(())
+    }
+
+    fn item(&mut self, item_id: u64, context: &Context<'_>) -> ShapeResult<()> {
         let doc = self.doc;
         let entity = doc.entity(item_id).ok_or(Invalid("Missing model item"))?;
         let (target_id, style_ids, name) =
@@ -667,6 +724,8 @@ impl Builder<'_> {
         } else {
             None
         };
+        // A hidden attribute still has a place in its insertion's value list.
+        let value_override = attribute.as_ref().and_then(|a| context.attributes?.next(a));
         let visible = context.visible
             && attribute.as_ref().is_none_or(|a| a.visible)
             && !self.layers.hidden.contains(&item_id)
@@ -760,10 +819,18 @@ impl Builder<'_> {
             self.drawing.callouts.push(group);
             return Ok(());
         }
+        if let Some(members) = text::collected(target) {
+            return self.collected_text(members, &source, &style, transform);
+        }
         let geometry = if is_text {
             self.budget.emit()?;
             Geometry::Text(Box::new(text::resolve(
-                doc, target_id, transform, &style, attribute,
+                doc,
+                target_id,
+                transform,
+                &style,
+                attribute,
+                value_override,
             )?))
         } else if let Some((map_id, location)) = mapping {
             let (origin, definition_id) = doc
@@ -797,7 +864,21 @@ impl Builder<'_> {
                 local,
                 transform: matrix,
             });
+            // Resolve values per insertion. Nested symbols get their own
+            // bindings, even when their tag names coincide with a parent's.
+            let attributes = if name.rsplit_once(';').is_some_and(|(_, marker)| {
+                marker.eq_ignore_ascii_case("Attribute_subfigure_locate")
+            }) {
+                let raw = target
+                    .record("MAPPED_ITEM")
+                    .map_or("", |r| named(doc, target_id, r));
+                self.budget.charge(raw.len())?;
+                Some(text::attribute_values(raw))
+            } else {
+                None
+            };
             let next = Context {
+                attributes: attributes.as_ref(),
                 annotation: context.annotation.clone(),
                 sheet: context.sheet,
                 view: context.view,

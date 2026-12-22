@@ -122,3 +122,68 @@ def test_paper_and_layout_commands(tmp_path):
     assert len(cad.modelspace().query("DIMENSION")) == 2
     assert len(cad.modelspace().query("LEADER")) == 1
     assert cad.layout().name == "Assembly"
+
+
+def test_cli_font_mapping_on_live_labels_and_style_tables(tmp_path):
+    from xml.etree import ElementTree
+
+    src = tmp_path / "text.stp"
+    src.write_bytes(scene(TEXT))
+    sheet = tmp_path / "render.svg"
+    cli(
+        "svg",
+        src,
+        "--font-map",
+        "*=Default Name",
+        "--font-map",
+        "EXAMPLE.ttf=Local KR",
+        "-o",
+        sheet,
+    )
+    node = ElementTree.parse(sheet).find(".//{*}text")
+    assert node.get("font-family").startswith("Local KR,")
+    ir = cli("ir", src, "--font-map", "Example=KOSDICED.shx", "--no-validate")
+    table = json.loads(ir.stdout)["tables"]["text_styles"]
+    assert table["Plain"] == {"font": "KOSDICED.shx", "big_font": "KOSDICHD.shx"}
+    result = cli(
+        "svg",
+        src,
+        "--font-map",
+        "*=../local.ttf",
+        "-o",
+        tmp_path / "bad.svg",
+        success=False,
+    )
+    assert b"font mapping" in result.stderr
+    out = tmp_path / "font.svg"
+    cli("svg", src, "--shx-font", tmp_path / "missing.shx", "-o", out, success=False)
+    assert not out.exists()
+
+
+def test_viewer_text_cli_preserves_local_font_mapping(tmp_path):
+    src = tmp_path / "text.stp"
+    src.write_bytes(scene(TEXT))
+    out = tmp_path / "live.svg"
+    cli("svg", src, "--viewer-text", "--font-map", "*=Local KR", "-o", out)
+    assert out.read_text(encoding="utf-8") == kos.readfile(src).to_svg(
+        viewer_text=True, font_map={"*": "Local KR"}
+    )
+
+
+def test_cli_dxf_font_pair(tmp_path):
+    pytest.importorskip("cad2d_ir")
+    ezdxf = pytest.importorskip("ezdxf")
+    src = tmp_path / "text.stp"
+    src.write_bytes(scene(TEXT))
+    out = tmp_path / "labels.dxf"
+    cli("dxf", src, "--font-map", "Example=KOSDICHD.shx", "-o", out)
+    style = ezdxf.readfile(out).styles.get("Plain").dxf
+    assert (style.font, style.bigfont) == ("KOSDICED.shx", "KOSDICHD.shx")
+
+
+def test_shx_extra_is_optional(tmp_path, monkeypatch):
+    doc = kos.loads(scene(TEXT))
+    monkeypatch.setitem(sys.modules, "ezdxf.fonts", None)
+    assert "실외±" in doc.to_svg()
+    with pytest.raises(ImportError, match=r"ezkosdic\[shx\]"):
+        doc.to_svg(shx_fonts=[tmp_path / "unused.shx"])

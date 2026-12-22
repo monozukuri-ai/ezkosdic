@@ -265,6 +265,13 @@ class TextAttribute:
 
 @dataclass(frozen=True)
 class Text:
+    """Placed text, including the attribute value of this insertion.
+
+    If an insertion changes the label, literal retains the original string.
+    Rotation, slant and mirror parity include the placement transform. The
+    box angles and mirror direction retain the source style parameters.
+    """
+
     kind: ClassVar[str] = "text"
     text: str
     name: str
@@ -283,6 +290,9 @@ class Text:
     mirror_direction: XY | None
     transform: Affine
     attribute: TextAttribute | None = None
+    box_slant: float = 0.0
+    box_rotation: float = 0.0
+    literal: str | None = None
 
 
 Curve: TypeAlias = Line | Polyline | Circle | Arc | Ellipse | Bezier

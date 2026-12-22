@@ -51,6 +51,13 @@ def _json(value: Any) -> bytes:
     ).encode()
 
 
+def _font_pair(spec: str) -> tuple[str, str]:
+    source, sep, target = spec.partition("=")
+    if not sep or not source.strip() or not target.strip():
+        raise argparse.ArgumentTypeError("Expected SOURCE=TARGET")
+    return source, target
+
+
 def _parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(prog="ezkosdic", description=__doc__)
     cli.add_argument("--version", action="version", version=__version__)
@@ -112,6 +119,27 @@ def _parser() -> argparse.ArgumentParser:
                 )
             p.add_argument("--sheet", type=int, help="Sheet instance id")
             p.add_argument("--view", type=int, help="View instance id")
+        if cmd == "svg":
+            p.add_argument(
+                "--viewer-text",
+                action="store_true",
+                help="Approximate KOSDIC Viewer TrueType placement for live labels",
+            )
+            p.add_argument(
+                "--shx-font",
+                type=Path,
+                action="append",
+                metavar="FILE",
+                help="Draw with a local KOSDIC SHX. Repeat for the Korean BIGFONT",
+            )
+        if cmd in {"svg", "ir", "dxf"}:
+            p.add_argument(
+                "--font-map",
+                metavar="SOURCE=TARGET",
+                type=_font_pair,
+                action="append",
+                help="Replace one font with a local family (SVG) or file name (IR/DXF). Repeatable",
+            )
         if cmd == "drawing":
             p.add_argument("--include-hidden", action="store_true")
         if cmd in {"ir", "dxf"}:
@@ -156,7 +184,12 @@ def _convert(args: argparse.Namespace) -> bytes:
         return png
     if cmd == "svg":
         return doc.to_svg(
-            sheet_id=args.sheet, view_id=args.view, clip=not args.no_clip
+            sheet_id=args.sheet,
+            view_id=args.view,
+            clip=not args.no_clip,
+            font_map=dict(args.font_map or ()),
+            shx_fonts=args.shx_font or (),
+            viewer_text=args.viewer_text,
         ).encode()
     if cmd == "drawing":
         return _json(
@@ -173,6 +206,7 @@ def _convert(args: argparse.Namespace) -> bytes:
         "sheet_id": args.sheet,
         "view_id": args.view,
         "preserve_blocks": not args.flatten,
+        "font_map": dict(args.font_map or ()),
         "space": args.space,
         "clip": not args.no_clip,
         "clip_tolerance": args.clip_tolerance,
@@ -199,6 +233,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.output and args.output.exists() and args.input.samefile(args.output):
             raise ValueError("Input and output must be different files")
+        if args.command == "svg" and args.shx_font:
+            from ._shx import check_output
+
+            check_output(args.output, args.shx_font)
         data = _convert(args)
         if args.output is None:
             sys.stdout.buffer.write(data)

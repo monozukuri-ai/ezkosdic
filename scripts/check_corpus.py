@@ -85,6 +85,26 @@ def check_item(row: dict[str, Any], item: Any) -> None:
             raise ValueError("Text placement mismatch")
         if not close(0, math.remainder(row["rotation"] - attrs.rotation, 360)):
             raise ValueError("Text rotation mismatch")
+        if not close(attrs.width, row["width_factor"]) or not close(
+            attrs.oblique, row["oblique_deg"]
+        ):
+            raise ValueError("Text width or oblique angle mismatch")
+        if (
+            attrs.halign != {"left": 0, "center": 1, "right": 2}[row["halign"]]
+            or attrs.valign
+            != {"baseline": 0, "bottom": 1, "middle": 2, "top": 3}[row["valign"]]
+        ):
+            raise ValueError("Text alignment mismatch")
+        if attrs.text_generation_flag != (
+            4 if row["metadata"]["kosdic"]["mirrored"] else 0
+        ):
+            raise ValueError("Text reflection mismatch")
+        if attrs.style.casefold() != row["style"].casefold():
+            raise ValueError("Text style mismatch")
+        style = item.doc.styles.get(attrs.style).dxf
+        vertical = row["metadata"]["kosdic"]["path"] == "down" and bool(style.bigfont)
+        if bool(style.flags & 4) != vertical:
+            raise ValueError("Vertical text style mismatch")
     if kind == "LWPOLYLINE":
         if item.closed != row["closed"] or len(item) != len(row["vertices"]):
             raise ValueError("Polyline vertex count or closure mismatch")
@@ -138,6 +158,7 @@ def check_item(row: dict[str, Any], item: Any) -> None:
 
 def check_dxf(result: ezkosdic.IRResult, path: Path) -> None:
     import ezdxf
+    from cad2d_ir.fonts import style_font
 
     document = result.document
     out = result.to_dxf()
@@ -145,6 +166,20 @@ def check_dxf(result: ezkosdic.IRResult, path: Path) -> None:
         raise ValueError(f"DXF writer returned {len(out.warnings)} warnings")
     path.write_bytes(out.data)
     dxf = ezdxf.readfile(path)
+    for name, style in document["tables"]["text_styles"].items():
+        actual_style = dxf.styles.get(name)
+        # DXF group 3 is a file, even if the IR carries a family name.
+        expected = style_font(style.get("font"), style.get("family"))
+        big = style.get("big_font")
+        if actual_style.dxf.font.casefold() != expected.file.casefold():
+            raise ValueError("Text style font mismatch")
+        if (
+            expected.family
+            and actual_style.get_extended_font_data()[0] != expected.family
+        ):
+            raise ValueError("Text style family mismatch")
+        if big and actual_style.dxf.bigfont.casefold() != big.casefold():
+            raise ValueError("Text style BIGFONT mismatch")
     header = document["header"]
     if header["units"] == "custom":
         expected_units = {0.001: 13, 1e6: 7}[header["unit_scale_to_mm"]]
@@ -234,10 +269,12 @@ def check_dxf(result: ezkosdic.IRResult, path: Path) -> None:
         )
 
 
-def check_svg(doc: ezkosdic.Document, sheet: ezkosdic.Sheet) -> None:
-    """Reparse the sheet and compare its live text and viewport masks."""
+def check_svg(
+    doc: ezkosdic.Document, sheet: ezkosdic.Sheet, shx_fonts: tuple[Path, ...] = ()
+) -> Counter[str]:
+    """Reparse the sheet and compare its labels, glyphs and viewport masks."""
     assert sheet.size is not None
-    root = ElementTree.fromstring(doc.to_svg(sheet_id=sheet.id))
+    root = ElementTree.fromstring(doc.to_svg(sheet_id=sheet.id, shx_fonts=shx_fonts))
     box = [float(x) for x in root.attrib["viewBox"].split()]
     group = root.find("{*}g")
     if group is None:
@@ -270,10 +307,35 @@ def check_svg(doc: ezkosdic.Document, sheet: ezkosdic.Sheet) -> None:
     labels = [
         e.geometry for e in paper.entities if isinstance(e.geometry, ezkosdic.Text)
     ]
-    nodes = root.findall(".//{*}text")
+    nodes = [
+        node
+        for node in root.iter()
+        if node.tag.endswith("}text") or node.get("role") == "img"
+    ]
     if len(nodes) != len(labels):
         raise ValueError("SVG text count mismatch")
+    counts: Counter[str] = Counter()
+    if shx_fonts:
+        counts.update(shx_labels=0, shx_glyphs=0, shx_fallback_labels=0)
+    paths = {
+        "#" + path.attrib["id"]
+        for path in root.findall("{*}defs/{*}path")
+        if path.get("d", "").startswith("M")
+    }
     for node, label in zip(nodes, labels):
+        if node.get("role") == "img":
+            if not shx_fonts or node.get("aria-label") != label.text:
+                raise ValueError("SVG stroke label mismatch")
+            if node.findtext("{*}title") != label.text:
+                raise ValueError("SVG stroke title mismatch")
+            uses = node.findall("{*}use")
+            if not uses or any(
+                u.get("{http://www.w3.org/1999/xlink}href") not in paths for u in uses
+            ):
+                raise ValueError("Missing or broken SVG glyph reference")
+            counts.update(shx_labels=1, shx_glyphs=len(uses))
+        elif shx_fonts and label.text.strip():
+            counts["shx_fallback_labels"] += 1
         if label.text.isprintable() and "".join(node.itertext()) != label.text:
             raise ValueError("SVG label mismatch")
     masks = {el.attrib["id"] for el in root.findall(".//{*}clipPath")}
@@ -300,6 +362,7 @@ def check_svg(doc: ezkosdic.Document, sheet: ezkosdic.Sheet) -> None:
     for group in root.findall(".//*[@clip-path]"):
         if group.attrib["clip-path"] not in targets:
             raise ValueError("Broken SVG clip path reference")
+    return counts
 
 
 def check_stp(doc: ezkosdic.Document) -> None:
@@ -328,6 +391,7 @@ def _check_files(
     dxf: str,
     compare_stp: bool,
     layouts: bool,
+    shx_fonts: tuple[Path, ...],
 ) -> dict[str, Any]:
     if dxf != "none" or layouts:
         import cad2d_ir
@@ -376,7 +440,7 @@ def _check_files(
                     normalized_closures=drawing.normalized_closures,
                 )
                 diagnostics.update(issue.code for issue in drawing.diagnostics)
-                if layouts:
+                if layouts or shx_fonts:
                     paper = doc.to_paper()
                     totals.update(
                         sheets=len(paper.sheets),
@@ -392,10 +456,11 @@ def _check_files(
                     diagnostics.update("paper: " + d.code for d in paper.diagnostics)
                     for sheet in paper.sheets:
                         if sheet.size and min(sheet.size) > 0:
-                            check_svg(doc, sheet)
+                            totals.update(check_svg(doc, sheet, shx_fonts))
                             totals["svg_sheets"] += 1
                         else:
                             totals["svg_missing_size"] += 1
+                if layouts:
                     selections = [
                         ("layout", None),
                         *(("paper", s.id) for s in paper.sheets),
@@ -475,6 +540,7 @@ def run(
     *,
     compare_stp: bool = False,
     layouts: bool = False,
+    shx_fonts: tuple[Path, ...] = (),
     jobs: int = 1,
 ) -> dict[str, Any]:
     paths = sorted(
@@ -488,14 +554,20 @@ def run(
         raise ValueError("jobs must be positive")
     jobs = min(jobs, len(paths))
     if jobs == 1:
-        result = _check_files(root, paths, dxf, compare_stp, layouts)
+        result = _check_files(root, paths, dxf, compare_stp, layouts, shx_fonts)
     else:
         # Interleave paths to spread large drawings across workers.
         # Each process owns its temporary file and DXF reader state.
         with ProcessPoolExecutor(max_workers=jobs) as pool:
             pending = [
                 pool.submit(
-                    _check_files, root, paths[i::jobs], dxf, compare_stp, layouts
+                    _check_files,
+                    root,
+                    paths[i::jobs],
+                    dxf,
+                    compare_stp,
+                    layouts,
+                    shx_fonts,
                 )
                 for i in range(jobs)
             ]
@@ -536,6 +608,13 @@ def main() -> int:
         help="Check each flattened sheet, SVG and native DXF paper layout",
     )
     parser.add_argument(
+        "--shx-font",
+        action="append",
+        type=Path,
+        metavar="FILE",
+        help="Check SVG stroke paths and count live fallbacks. Repeat for a BIGFONT",
+    )
+    parser.add_argument(
         "--jobs", type=int, default=1, help="Parallel workers for large directories"
     )
     args = parser.parse_args()
@@ -546,6 +625,7 @@ def main() -> int:
         args.dxf,
         compare_stp=args.compare_stp,
         layouts=args.layouts,
+        shx_fonts=tuple(args.shx_font or ()),
         jobs=args.jobs,
     )
     print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False))

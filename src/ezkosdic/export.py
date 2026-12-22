@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import PureWindowsPath
 from typing import Any, Literal
 
+from ._fonts import dxf_fonts, font_map_keys, substitute
 from ._ir_geometry import UnsupportedGeometry, geometry_fields
 from .document import Diagnostic, Document
 from .drawing import Callout, Drawing, Placement, Source, Style, Text
@@ -56,7 +57,7 @@ class IRResult:
             or meta.get("space") == "paper"
             or self.document.get("header", {}).get("units") == "custom"
             or (native_annotations and meta.get("callouts"))
-            or any(_close_parameters(self.document))
+            or any(_dxf_corrections(self.document))
         ):
             from ._layout_dxf import write_layouts
 
@@ -76,16 +77,30 @@ class DXFResult:
     warnings: tuple[str, ...]
 
 
-def _close_parameters(
+def _vertical_shx(data: dict[str, Any], row: dict[str, Any]) -> bool:
+    # Only the KOSDIC SHX pairs supply a verified vertical writing mode.
+    # The IR stores the text path in metadata, outside its STYLE table.
+    if row.get("metadata", {}).get("kosdic", {}).get("path") != "down":
+        return False
+    style = data["tables"]["text_styles"][row["style"]]
+    return bool(style.get("big_font"))
+
+
+def _dxf_corrections(
     data: dict[str, Any],
 ) -> Iterator[tuple[str | None, int, dict[str, Any]]]:
-    """Locate conics at risk of endpoint collapse under 12-digit DXF rounding."""
+    """Find text flags and conic endpoints needing restoration in DXF."""
     sections: list[tuple[str | None, list[dict[str, Any]]]] = [(None, data["entities"])]
     sections.extend(
         (name, block["entities"]) for name, block in data["tables"]["blocks"].items()
     )
     for name, rows in sections:
         for index, row in enumerate(rows):
+            if row["kind"] == "TEXT":
+                meta = row.get("metadata", {}).get("kosdic", {})
+                if meta.get("mirrored") or _vertical_shx(data, row):
+                    yield name, index, row
+                continue
             if row["kind"] == "ARC":
                 gap = abs(row["end_angle"] - row["start_angle"]) / 360
             elif row["kind"] == "ELLIPSE":
@@ -200,6 +215,7 @@ class _Exporter:
             "blocks": {},
         }
         self.layer_names: dict[str, str] = {}
+        self.style_names: dict[str, tuple[str, bool]] = {}
         self.layer_overrides: dict[Source, str] = {}
         self.models = {m.id: m for m in drawing.definitions}
         self.buckets: dict[int | None, list[tuple[int, dict[str, Any]]]] = defaultdict(
@@ -283,8 +299,16 @@ class _Exporter:
         font = PureWindowsPath(text.font).name if text.font else ""
         details = {"font": font} if font else {}
         name, idx = base, 1
-        while name in styles and styles[name] != details:
+        # A later font substitution can select a vertical SHX style.
+        # Its writing direction is shared by every entity using that style.
+        vertical = text.path == "down"
+        # The DXF STYLE table is case-insensitive, even across blocks.
+        while entry := self.style_names.get(name.casefold()):
+            existing, stacked = entry
+            if stacked == vertical and styles[existing] == details:
+                return existing
             name, idx = f"{base}_{idx}", idx + 1
+        self.style_names[name.casefold()] = (name, vertical)
         styles[name] = details
         return name
 
@@ -307,11 +331,20 @@ class _Exporter:
                 fields["metadata"] = {
                     "kosdic": {
                         "name": text.name,
+                        "font": text.font,
+                        "style_name": text.style_name,
                         "spacing": text.spacing,
                         "path": text.path,
                         "mirrored": text.mirrored,
+                        "mirror_direction": list(text.mirror_direction)
+                        if text.mirror_direction is not None
+                        else None,
+                        "box_slant": text.box_slant,
+                        "box_rotation": text.box_rotation,
                     }
                 }
+                if text.literal is not None:
+                    fields["metadata"]["kosdic"]["literal"] = text.literal
                 if text.attribute is not None:
                     fields["metadata"]["kosdic"]["attribute"] = asdict(text.attribute)
             if notes:
@@ -465,6 +498,7 @@ def export_ir(
     space: Literal["model", "paper", "layout"] = "model",
     clip: bool = True,
     clip_tolerance: float | None = None,
+    font_map: Mapping[str, str] | None = None,
     validate: bool = True,
 ) -> IRResult:
     """Export a model selection, flattened sheet or native paper layouts."""
@@ -515,6 +549,11 @@ def export_ir(
             result = _Exporter(drawing, preserve_blocks).run()
     else:
         raise ValueError("space must be 'model', 'paper' or 'layout'")
+    fonts = font_map_keys(font_map)
+    for style in result.document["tables"]["text_styles"].values():
+        font = style.get("font", "")
+        mapped = substitute(font, fonts)
+        style.update(dxf_fonts(mapped or font, explicit=bool(mapped)))
     if validate:
         _cad2d_ir().validate_ir(result.document)
     return result
@@ -529,6 +568,7 @@ def export_dxf(
     space: Literal["model", "paper", "layout"] = "model",
     clip: bool = True,
     clip_tolerance: float | None = None,
+    font_map: Mapping[str, str] | None = None,
     native_annotations: bool = False,
 ) -> DXFResult:
     """Encode a validated drawing using the optional CAD 2D IR writer."""
@@ -541,5 +581,6 @@ def export_dxf(
         space=space,
         clip=clip,
         clip_tolerance=clip_tolerance,
+        font_map=font_map,
     )
     return result.to_dxf(native_annotations=native_annotations)

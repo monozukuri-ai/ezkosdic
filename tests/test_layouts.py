@@ -6,7 +6,7 @@ from xml.etree import ElementTree
 
 import ezdxf
 import pytest
-from kosdic_data import DIMENSION, LEADER, LINE, scene
+from kosdic_data import DIMENSION, LEADER, LINE, lettering, scene
 from test_paper import CROSS, DISK, NOTCH, VIEWS, mask, multi
 
 import ezkosdic as kos
@@ -700,8 +700,9 @@ def test_svg_attribute_advance_corrects_only_oversized_tag_widths(
     (item,) = d.to_drawing().entities
     assert item.geometry.extent == (source_width, 4.0)
     node = ElementTree.fromstring(d.to_svg()).find(".//{*}text")
-    assert node.text == "02" and node.get("text-anchor") == "end"
-    assert node.get("dx") == "0 25" and "letter-spacing" not in node.attrib
+    assert "".join(node.itertext()) == "02" and node.get("text-anchor") == "end"
+    assert "dx" not in node.attrib and node.get("letter-spacing") == "25"
+    assert node[0].text == "2" and node[0].get("letter-spacing") == "0"
     assert float(node.get("textLength")) * 0.04 == pytest.approx(expected)
     original = kos.loads(scene(body.replace(";Attribute_text_string", "")))
     text = ElementTree.fromstring(original.to_svg()).find(".//{*}text")
@@ -738,15 +739,49 @@ def test_uniform_dimension_style_defaults_and_distinct_extension_offsets():
     dims = list(dx.modelspace().query("DIMENSION"))
     assert dx.header["$DIMASZ"] == 4.125
     assert dx.header["$DIMTXT"] == 3.5
+    assert dx.dimstyles.get("Standard").dxf.dimtxsty == "Dimensions"
     assert dx.header["$DIMEXE"] == 2
     for dim in dims:
         style = dim.override().dimstyle_attribs
         assert style["dimasz"] == 4.125
         assert style["dimtxt"] == 3.5
+        assert style["dimtxsty"] == "Dimensions"
         assert style["dimexe"] == 2
         assert dim.has_xdata("EZKOSDIC")
     assert [d.override().dimstyle_attribs["dimexo"] for d in dims] == [11.0, 1.0]
     assert dx.header.get("$DIMEXO") is None
+
+
+@pytest.mark.parametrize("space", ["model", "paper", "layout"])
+def test_dimension_regeneration_preserves_distinct_mapped_fonts(space):
+    data = DEMO.read_bytes().replace(
+        b"'90',#394,'middleline centre',.RIGHT.,#60)",
+        b"'90',#394,'middleline centre',.RIGHT.,#6100)",
+    )
+    doc = kos.loads(
+        data.replace(b"#64=", b"#6100=PRE_DEFINED_TEXT_FONT('Batang');\n#64=")
+    )
+    dx = reopen(
+        doc.to_dxf(
+            space=space,
+            view_id=10 if space == "model" else None,
+            native_annotations=True,
+            font_map={"Dotum": "KOSDICED.shx", "Batang": "Malgun.ttf"},
+        )
+    )
+    assert dx.dimstyles.get("Standard").dxf.dimtxsty.casefold() == "standard"
+    expected = {"60": ("kosdiced.shx", "kosdichd.shx"), "90": ("malgun.ttf", "")}
+    dims = list(dx.query("DIMENSION"))
+    assert len(dims) == 2
+    for dim in dims:
+        name = dim.override().dimstyle_attribs["dimtxsty"]
+        (source,) = dim.get_geometry_block().query("TEXT")
+        assert source.dxf.style == name
+        font = dx.styles.get(name).dxf
+        assert (font.font.casefold(), font.bigfont.casefold()) == expected[dim.dxf.text]
+        dim.render()
+        (regenerated,) = dim.get_geometry_block().query("MTEXT TEXT")
+        assert regenerated.dxf.style == name
 
 
 def test_mixed_arrow_sizes_keep_source_graphics_without_a_common_arrow_length():
@@ -765,3 +800,119 @@ def test_non_arrow_terminators_do_not_receive_arrow_length(arrow):
     (dim,) = dx.query("DIMENSION")
     assert "dimasz" not in dim.override().dimstyle_attribs
     assert dx.header.get("$DIMASZ") is None
+
+
+@pytest.mark.parametrize("space", ["model", "paper", "layout"])
+@pytest.mark.parametrize("blocks", [False, True])
+@pytest.mark.parametrize(
+    "mirror,flag,angle", [("1.,0.", 4, -90), ("0.,1.", 4, 90), ("1.,1.", 0, -90)]
+)
+def test_mirrored_korean_font_roundtrip(space, blocks, mirror, flag, angle):
+    doc = kos.loads(
+        scene(
+            lettering("A문", direction="0.,1.", mirror=mirror, slant=0.2),
+            encoding="utf-8",
+        )
+    )
+    result = doc.to_ir(
+        space=space, preserve_blocks=blocks, font_map={"dotum.ttf": "KOSDICES.shx"}
+    )
+    pair = result.document["tables"]["text_styles"]["Plain"]
+    assert pair == {"font": "KOSDICES.shx", "big_font": "KOSDICHS.shx"}
+    dx = reopen(result.to_dxf())
+    (label,) = dx.query("TEXT")
+    attrs = label.dxf
+    assert attrs.text == "A문" and attrs.text_generation_flag == flag
+    assert attrs.rotation == pytest.approx(angle)
+    assert attrs.oblique == pytest.approx(math.degrees(0.2))
+    assert attrs.width == pytest.approx(0.75)
+    assert (attrs.halign, attrs.valign) == (1, 2)
+    assert tuple(attrs.align_point)[:2] == pytest.approx((15, 14))
+    style = dx.styles.get(attrs.style).dxf
+    assert (style.font, style.bigfont) == ("KOSDICES.shx", "KOSDICHS.shx")
+
+
+@pytest.mark.parametrize(
+    "space,blocks",
+    [("model", False), ("model", True), ("layout", True), ("paper", False)],
+)
+@pytest.mark.parametrize("mirror,flag", [("0.,0.", 0), ("0.,1.", 4)])
+def test_vertical_shx_style_is_independent_of_horizontal_and_mirror(
+    space, blocks, mirror, flag
+):
+    body = (
+        lettering("Across", mirror=mirror)
+        + """
+#200=TEXT_LITERAL_WITH_EXTENT('','세로',#107,'middleline centre',.DOWN.,#104,#105);
+#201=ANNOTATION_TEXT_OCCURRENCE('Edges;T',(#102),#200);
+"""
+    )
+    doc = kos.loads(scene(body, items="#201,#101", encoding="utf-8"))
+    result = doc.to_ir(
+        space=space, preserve_blocks=blocks, font_map={"dotum": "KOSDICHD.shx"}
+    )
+    dx = reopen(result.to_dxf())
+    labels = {e.dxf.text: e.dxf for e in dx.query("TEXT")}
+    assert labels.keys() == {"Across", "세로"}
+    assert labels["Across"].style.casefold() != labels["세로"].style.casefold()
+    for value, attrs in labels.items():
+        style = dx.styles.get(attrs.style).dxf
+        assert (style.font, style.bigfont) == ("KOSDICED.shx", "KOSDICHD.shx")
+        assert bool(style.flags & 4) == (value == "세로")
+        assert attrs.text_generation_flag == flag
+    ttf = reopen(doc.to_dxf(space=space, preserve_blocks=blocks))
+    assert all(not ttf.styles.get(e.dxf.style).dxf.flags & 4 for e in ttf.query("TEXT"))
+
+
+def test_bigfont_source_and_explicit_ttf_mapping(tmp_path):
+    doc = kos.loads(scene(lettering(font="KOSDICHD.shx")))
+    data = doc.to_ir().document["tables"]["text_styles"]["Plain"]
+    assert data == {"font": "KOSDICED.shx", "big_font": "KOSDICHD.shx"}
+    target = tmp_path / "mapped.dxf"
+    result = doc.write_dxf(target, font_map={"KOSDICHD.shx": "Malgun.ttf"})
+    assert target.read_bytes() == result.data
+    style = reopen(result).styles.get("Plain").dxf
+    assert style.font.casefold() == "malgun.ttf" and not style.bigfont
+
+
+def test_case_insensitive_style_collision_does_not_swap_fonts():
+    body = (
+        lettering("Latin")
+        + """
+#200=TEXT_LITERAL_WITH_EXTENT('','Second',#107,'baseline left',.RIGHT.,#204,#105);
+#201=ANNOTATION_TEXT_OCCURRENCE('Edges;T',(#202),#200);
+#202=PRESENTATION_STYLE_ASSIGNMENT((#203));
+#203=(TEXT_STYLE('PLAIN',#109)TEXT_STYLE_WITH_BOX_CHARACTERISTICS((BOX_HEIGHT(2.))));
+#204=PRE_DEFINED_TEXT_FONT('Other.ttf');
+"""
+    )
+    doc = kos.loads(scene(body, items="#101,#201"))
+    dx = reopen(doc.to_dxf())
+    assert {
+        e.dxf.text: dx.styles.get(e.dxf.style).dxf.font for e in dx.query("TEXT")
+    } == {
+        "Latin": "gulim.ttc",
+        "Second": "Other.ttf",
+    }
+
+
+@pytest.mark.parametrize(
+    ("source", "filename", "family"),
+    [
+        ("DoTuM.ttf", "gulim.ttc", "Dotum"),
+        ("gulim.ttc", "gulim.ttc", "Dotum"),
+        ("돋움체", "gulim.ttc", "DotumChe"),
+        ("Gulim", "gulim.ttc", "Gulim"),
+        ("궁서", "batang.ttc", "Gungsuh"),
+    ],
+)
+def test_collection_names_survive_dxf_style_xdata(source, filename, family):
+    doc = kos.loads(scene(lettering("도면", font=source), encoding="utf-8"))
+    ir = doc.to_ir(preserve_blocks=False)
+    assert ir.document["entities"][0]["metadata"]["kosdic"]["font"] == source
+    style = reopen(ir.to_dxf()).styles.get("Plain")
+    assert style.dxf.font == filename
+    assert style.get_extended_font_data()[0] == family
+    assert style.get_xdata("ACAD")[1].value >> 8 == 129
+    original = doc.to_ir(font_map={source: "dotum.ttf"})
+    assert original.document["tables"]["text_styles"]["Plain"] == {"font": "dotum.ttf"}

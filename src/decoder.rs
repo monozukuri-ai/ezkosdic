@@ -98,13 +98,27 @@ impl Decoder {
         }
     }
     pub fn record(&mut self, r: stepq::p21::Record<'_>, id: Option<u64>) -> Result<Record> {
+        self.record_in_context(r, id, false)
+    }
+    fn record_in_context(
+        &mut self,
+        r: stepq::p21::Record<'_>,
+        id: Option<u64>,
+        text_identifier: bool,
+    ) -> Result<Record> {
         let name = String::from_utf8_lossy(r.name()).to_ascii_uppercase();
-        let kosdic_text = name.starts_with('!')
+        let kosdic_text = (text_identifier && name == "IDENTIFIER")
+            || name.starts_with('!')
             || matches!(
                 name.as_str(),
                 "TEXT_LITERAL_WITH_EXTENT"
                     | "TEXT_LITERAL"
+                    | "TEXT_STYLE"
+                    | "TEXT_STYLE_WITH_BOX_CHARACTERISTICS"
+                    | "TEXT_STYLE_WITH_SPACING"
+                    | "TEXT_STYLE_WITH_MIRROR"
                     | "STYLED_ITEM"
+                    | "MAPPED_ITEM"
                     | "REPRESENTATION_ITEM"
                     | "PRESENTATION_LAYER_ASSIGNMENT"
                     | "DRAUGHTING_MODEL"
@@ -137,7 +151,9 @@ impl Decoder {
             }
             Param::Binary(v) => Value::Binary(String::from_utf8_lossy(v.text()).into_owned()),
             Param::Reference(n) => Value::Reference(n),
-            Param::Typed(t) => Value::Typed(Box::new(self.record(t, id)?)),
+            Param::Typed(t) => {
+                Value::Typed(Box::new(self.record_in_context(t, id, kosdic_text)?))
+            }
             Param::List(ps) => Value::List(
                 ps.map(|p| self.value(p, id, kosdic_text))
                     .collect::<Result<_>>()?,

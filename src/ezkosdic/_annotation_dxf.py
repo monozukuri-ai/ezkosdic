@@ -181,6 +181,9 @@ def _dimension_style(
     style = _extension_style(attrs, parts.get("extension_line", []))
     if label:
         style["dimtxt"] = label["height"]
+        # The anonymous block holds the displayed text. CAD applications
+        # regenerating that block use the dimension's own text style.
+        style["dimtxsty"] = label["style"]
     # Predefined KOSDIC arrowheads extend 7.5 units along the symbol's
     # local x axis. The transform already includes camera or block scale.
     arrows = [p for p in group["parts"] if p["role"] == "terminator" and p["enabled"]]
@@ -203,6 +206,9 @@ def _dimension_style(
 def dimension_defaults(doc: Any) -> None:
     """Support readers which regenerate all dimensions from the DXF header."""
     styles = [d.override().dimstyle_attribs for d in doc.query("DIMENSION")]
+    names = {s.get("dimtxsty") for s in styles}
+    if len(names) == 1 and None not in names:
+        doc.dimstyles.get("Standard").dxf.dimtxsty = names.pop()
     for key in ("dimasz", "dimtxt", "dimexo", "dimexe"):
         if styles and all(key in s for s in styles):
             value = _common([s[key] for s in styles])

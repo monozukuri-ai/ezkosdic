@@ -32,5 +32,10 @@ def test_plate_example():
     assert label.geometry.insert == (60.0, 42.0)
     assert label.layer == "Label"
     result = doc.to_ir(validate=False)
+    assert label.geometry.font == "Standard"
+    assert result.document["tables"]["text_styles"]["Standard"] == {
+        "font": "gulim.ttc",
+        "family": "Dotum",
+    }
     assert result.statistics == kos.Statistics(5, 0, 0, 0)
     assert len(result.document["tables"]["blocks"]) == 1

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from itertools import groupby, pairwise
-from pathlib import PureWindowsPath
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from ._ir_geometry import _ellipse, _sample_spline
+from ._shx import ShxFonts
+from ._svg_common import _n, _safe
+from ._svg_text import Lettering, draw_text
 from .drawing import (
     XY,
     Arc,
@@ -29,18 +32,8 @@ from .drawing import (
 _MM = {"mm": 1.0, "cm": 10.0, "m": 1e3, "km": 1e6, "um": 1e-3}
 
 
-def _n(n: float) -> str:
-    if not math.isfinite(n):
-        raise ValueError("Non-finite SVG coordinate")
-    return format(n, ".15g") if n else "0"
-
-
 def _xy(p: XY) -> str:
     return f"{_n(p[0])} {_n(p[1])}"
-
-
-def _safe(s: str) -> str:
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "\ufffd", s)
 
 
 def _color(name: str | None) -> str:
@@ -206,115 +199,6 @@ def _pattern(defs: Element, line: HatchLine, name: str, width: float) -> None:
     )
 
 
-def _text_advance(t: Text) -> float | None:
-    """Estimate the SVG advance without changing the stored PLANAR_EXTENT."""
-    if not t.extent or t.extent[0] <= 0:
-        return None
-    n = len(t.text)
-    if n == 1 and (t.attribute or t.spacing):
-        return None
-    width = t.extent[0]
-    # KOSCAD attributes can carry the width of the tag in place of
-    # the shorter value. Estimate from the tag only for comparable
-    # alphabets and when the width exceeds the value's character boxes.
-    if (
-        t.attribute
-        and 1 < n < len(t.attribute.tag)
-        and t.text.isascii()
-        and t.attribute.tag.isascii()
-    ):
-        boxes = n * t.height * t.width_factor + (n - 1) * max(t.spacing or 0, 0)
-        if width > boxes:
-            return width * (n / len(t.attribute.tag))
-    return width
-
-
-def _text(group: Element, t: Text, color: str) -> None:
-    # The page is y-up. Invert only the glyph's vertical coordinate.
-    c, s = math.cos(t.rotation), math.sin(t.rotation)
-    h = -1 if t.mirrored else 1
-    slant = math.tan(t.slant)
-    x, y = t.insert
-    matrix = (c, s, h * s - c * slant, -h * c - s * slant, x, y)
-    anchor = (
-        "middle"
-        if any(word in t.alignment for word in ("centre", "center"))
-        else ("end" if t.alignment.endswith("right") else "start")
-    )
-    baseline = "alphabetic"
-    if t.alignment.startswith(("top", "cap")):
-        baseline = "text-before-edge"
-    elif t.alignment.startswith(("middle", "half")):
-        baseline = "central"
-    elif t.alignment.startswith("bottom"):
-        baseline = "text-after-edge"
-    font = PureWindowsPath(t.font or "").stem
-    font = re.sub(r"[^\w -]", "", font)
-    fallback = "Noto Sans CJK KR, Malgun Gothic, Dotum, sans-serif"
-    if not font or font.lower() in ("standard", "sans-serif", "default"):
-        family = fallback
-    else:
-        family = f"{font}, {fallback}"
-    attrs = {
-        "fill": color,
-        "stroke": "none",
-        "font-size": _n(t.height),
-        "text-anchor": anchor,
-        "dominant-baseline": baseline,
-        "font-family": _safe(family),
-        "transform": "matrix(" + " ".join(map(_n, matrix)) + ")",
-        "{http://www.w3.org/XML/1998/namespace}space": "preserve",
-    }
-    # Latin CAD labels specify the height of the capitals. Keep the
-    # browser's font metrics in a stable range even on sub-mm sheets.
-    scale = 1.0
-    if (
-        t.path == "right"
-        and t.text.isascii()
-        and t.text.isprintable()
-        and any(ch.isalnum() for ch in t.text)
-        and t.height / 100 > 0
-    ):
-        scale = t.height / 100
-        attrs["font-size"] = "100"
-        attrs["style"] = "font-size-adjust:cap-height 1"
-        attrs["transform"] += f" scale({_n(scale)})"
-        if baseline in ("central", "text-before-edge"):
-            attrs["dominant-baseline"] = "alphabetic"
-            attrs["y"] = "50" if baseline == "central" else "100"
-    if t.spacing and len(t.text) > 1:
-        spacing = _n(t.spacing / scale)
-        if (
-            t.attribute
-            and t.text.isascii()
-            and t.text.isprintable()
-            and t.path == "right"
-        ):
-            # The gap is between characters. CSS letter-spacing also
-            # adds a trailing gap and shifts centred or right-aligned text.
-            attrs["dx"] = "0" + (" " + spacing) * (len(t.text) - 1)
-        else:
-            attrs["letter-spacing"] = spacing
-    advance = _text_advance(t)
-    if advance is not None:
-        attrs.update(textLength=_n(advance / scale), lengthAdjust="spacingAndGlyphs")
-    elif t.width_factor != 1:
-        attrs["transform"] += f" scale({_n(t.width_factor)} 1)"
-    if t.path in ("up", "down"):
-        attrs["writing-mode"] = "vertical-rl"
-        if t.path == "up":
-            attrs["transform"] += " rotate(180)"
-    elif t.path == "left":
-        attrs["direction"] = "rtl"
-    node = SubElement(group, "text", attrs)
-    lines = _safe(t.text).splitlines()
-    if len(lines) <= 1:
-        node.text = _safe(t.text)
-    else:
-        for i, value in enumerate(lines):
-            SubElement(node, "tspan", x="0", dy="1.2em" if i else "0").text = value
-
-
 def _draw(
     group: Element,
     item: DrawingEntity,
@@ -322,6 +206,7 @@ def _draw(
     base_width: float,
     index: int,
     symbol_scale: float,
+    lettering: Lettering,
 ) -> None:
     s = item.style
     g = item.geometry
@@ -340,7 +225,7 @@ def _draw(
             }
         )
     if isinstance(g, Text):
-        _text(SubElement(group, "g", attrs), g, color)
+        draw_text(SubElement(group, "g", attrs), g, color, lettering)
     elif isinstance(g, Point):
         SubElement(
             group,
@@ -489,7 +374,14 @@ def _line_sheet_scale(drawing: Drawing, w: float, h: float) -> float:
     return factor if math.isfinite(factor) and math.isfinite(factor * long) else 1.0
 
 
-def render(drawing: Drawing, *, clip: bool = True) -> str:
+def render(
+    drawing: Drawing,
+    *,
+    clip: bool = True,
+    font_map: Mapping[str, str] | None = None,
+    shx_fonts: ShxFonts = (),
+    viewer_text: bool = False,
+) -> str:
     if len(drawing.sheets) != 1 or drawing.space != "paper":
         raise ValueError("Select one sheet for SVG output")
     sheet = drawing.sheets[0]
@@ -546,6 +438,9 @@ def render(drawing: Drawing, *, clip: bool = True) -> str:
                 )
             masks[i] = names
     scales = _symbol_scales(drawing)
+    lettering = Lettering(defs, drawing.info.version, font_map, shx_fonts, viewer_text)
+    if shx_fonts:
+        root.set("xmlns:xlink", "http://www.w3.org/1999/xlink")
     base_width = math.hypot(w, h) * 0.0015
     index = 0
     for key, items in groupby(drawing.entities, lambda e: e.source.view_index):
@@ -561,7 +456,7 @@ def render(drawing: Drawing, *, clip: bool = True) -> str:
         for item in items:
             placement = item.source.parent_placement
             factor = scales[placement] if placement is not None else 1.0
-            _draw(group, item, defs, base_width, index, factor)
+            _draw(group, item, defs, base_width, index, factor, lettering)
             index += 1
     _screen_hairlines(defs, paper, w, h)
     return tostring(root, encoding="unicode") + "\n"

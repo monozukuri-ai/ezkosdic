@@ -237,3 +237,38 @@ LEADER = """
 #117=CARTESIAN_POINT('',(60.,35.));
 #118=DIRECTION('',(-1.,-1.));
 """
+
+
+def lettering(
+    text="AB",
+    *,
+    font="Dotum.ttf",
+    height=2.0,
+    width=1.5,
+    angle=0.0,
+    slant=0.0,
+    direction="1.,0.",
+    path="RIGHT",
+    mirror="0.,0.",
+    spacing=0.0,
+    align="middleline centre",
+    attribute="",
+    extent=8.0,
+):
+    """A text style and its independently oriented placement."""
+    marker = ";Attribute_text_string" if attribute else ""
+    return f"""
+#100=TEXT_LITERAL_WITH_EXTENT('{attribute}','{text}',#107,'{align}',.{path}.,#104,#105);
+#101=ANNOTATION_TEXT_OCCURRENCE('Edges;T{marker}',(#102),#100);
+#102=PRESENTATION_STYLE_ASSIGNMENT((#103));
+#103=(TEXT_STYLE('Plain',#109)TEXT_STYLE_WITH_BOX_CHARACTERISTICS((BOX_HEIGHT({height}),BOX_WIDTH({width}),BOX_SLANT_ANGLE({slant}),BOX_ROTATE_ANGLE({angle})))TEXT_STYLE_WITH_MIRROR(#111)TEXT_STYLE_WITH_SPACING(LENGTH_MEASURE({spacing})));
+#104=EXTERNALLY_DEFINED_TEXT_FONT(IDENTIFIER('{font}'),#106);
+#105=PLANAR_EXTENT('',{extent},{height});
+#106=EXTERNAL_SOURCE(IDENTIFIER('local'));
+#107=AXIS2_PLACEMENT_2D('',#108,#110);
+#108=CARTESIAN_POINT('',(15.,14.));
+#109=TEXT_STYLE_FOR_DEFINED_FONT(#33);
+#110=DIRECTION('',({direction}));
+#111=AXIS2_PLACEMENT_2D('',#1,#112);
+#112=DIRECTION('',({mirror}));
+"""

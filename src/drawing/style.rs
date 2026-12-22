@@ -154,7 +154,7 @@ impl Style {
                     .filter_map(Value::text)
                     .map(str::to_owned),
             );
-        } else if let Some(text) = doc.record(id, "TEXT_STYLE") {
+        } else if let Some(text) = doc.entity(id).and_then(super::text::style_record) {
             self.text_style_id = Some(id);
             self.color = text
                 .id(1)

@@ -336,10 +336,13 @@ impl Mask {
         // clipping is supplied by SVG clip paths and native DXF viewports.
         let [width, height] = text.extent.unwrap_or_else(|| {
             let n = text.text.chars().count() as f64;
-            [
-                n * text.height * text.width_factor + (n - 1.).max(0.) * text.spacing.unwrap_or(0.),
-                text.height,
-            ]
+            let gaps = (n - 1.).max(0.) * text.spacing.unwrap_or(0.);
+            let cell = text.height * text.width_factor;
+            if matches!(text.path.as_str(), "down" | "up") {
+                [cell, n * text.height + gaps]
+            } else {
+                [n * cell + gaps, text.height]
+            }
         });
         let align = &text.alignment;
         let x = if align.contains("centre") || align.contains("center") {

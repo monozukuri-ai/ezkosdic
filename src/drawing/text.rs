@@ -1,4 +1,6 @@
 use serde::Serialize;
+use std::cell::Cell;
+use std::collections::HashMap;
 
 use super::math::*;
 use super::{Problem::Invalid, ShapeResult, Style};
@@ -43,9 +45,68 @@ pub(super) fn attribute(occurrence: &str, target: &Entity) -> Option<TextAttribu
     })
 }
 
+#[derive(Default)]
+pub(super) struct AttributeValues<'a> {
+    by_tag: HashMap<String, Assignments<'a>>,
+}
+
+#[derive(Default)]
+struct Assignments<'a> {
+    values: Vec<&'a str>,
+    next: Cell<usize>,
+}
+
+impl<'a> AttributeValues<'a> {
+    pub(super) fn next(&self, attribute: &TextAttribute) -> Option<&'a str> {
+        // Bind equal tags in occurrence order. Ordinary text between two
+        // attributes must not consume a value. Reuse a lone assignment.
+        let assignments = self.by_tag.get(&attribute.tag.trim().to_lowercase())?;
+        let i = assignments.next.get();
+        if i + 1 < assignments.values.len() {
+            assignments.next.set(i + 1);
+        }
+        (!attribute.constant).then(|| assignments.values[i])
+    }
+}
+
+// Attribute_subfigure_locate, items 12-13. The 1.2 exchange diagram
+// uses "Tag:value;Tag:value", while KOSCAD also emits "Tag;value;Tag;value".
+// Preserve empty values and the order of repeated assignments.
+pub(super) fn attribute_values(name: &str) -> AttributeValues<'_> {
+    let mut values = AttributeValues::default();
+    let mut bind = |tag: &str, value| {
+        if !tag.trim().is_empty() {
+            values
+                .by_tag
+                .entry(tag.trim().to_lowercase())
+                .or_default()
+                .values
+                .push(value);
+        }
+    };
+    if name.split_terminator(';').all(|s| s.contains(':')) {
+        for (tag, value) in name.split_terminator(';').filter_map(|s| s.split_once(':')) {
+            bind(tag, value.trim());
+        }
+    } else {
+        let mut parts = name.split(';');
+        while let Some(tag) = parts.next() {
+            let Some(value) = parts.next() else {
+                if !tag.is_empty() {
+                    return AttributeValues::default();
+                }
+                break;
+            };
+            bind(tag, value);
+        }
+    }
+    values
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Text {
     pub text: String,
+    pub literal: Option<String>,
     pub name: String,
     pub attribute: Option<TextAttribute>,
     pub insert: Point,
@@ -53,6 +114,8 @@ pub struct Text {
     pub width_factor: f64,
     pub rotation: f64,
     pub slant: f64,
+    pub box_slant: f64,
+    pub box_rotation: f64,
     pub spacing: Option<f64>,
     pub alignment: String,
     pub path: String,
@@ -62,6 +125,30 @@ pub struct Text {
     pub mirrored: bool,
     pub mirror_direction: Option<Point>,
     pub transform: Transform,
+}
+
+pub(super) fn style_record(item: &Entity) -> Option<&Record> {
+    // A single subtype stores the inherited name and appearance first.
+    // Combined styles have a separate TEXT_STYLE record for these fields.
+    if item.complex {
+        return item.record("TEXT_STYLE");
+    }
+    item.records.first().filter(|r| {
+        matches!(
+            r.name.as_str(),
+            "TEXT_STYLE"
+                | "TEXT_STYLE_WITH_BOX_CHARACTERISTICS"
+                | "TEXT_STYLE_WITH_SPACING"
+                | "TEXT_STYLE_WITH_MIRROR"
+        )
+    })
+}
+
+pub(super) fn collected(item: &Entity) -> Option<&[Value]> {
+    let record = item
+        .record("COMPOSITE_TEXT")
+        .or_else(|| item.record("COMPOSITE_TEXT_WITH_EXTENT"))?;
+    Some(record.list(usize::from(!item.complex)).unwrap_or_default())
 }
 
 fn font(doc: &Document, id: u64) -> Option<String> {
@@ -87,6 +174,7 @@ pub(super) fn resolve(
     transform: Transform,
     style: &Style,
     attribute: Option<TextAttribute>,
+    value_override: Option<&str>,
 ) -> ShapeResult<Text> {
     let item = doc.entity(id).ok_or(Invalid("Missing text literal"))?;
     let extended = item.record("TEXT_LITERAL_WITH_EXTENT");
@@ -102,25 +190,64 @@ pub(super) fn resolve(
     } else {
         literal.string(0)
     };
-    let text = literal
+    let original = literal
         .string(offset)
         .ok_or(Invalid("Missing text content"))?;
+    let text = value_override.unwrap_or(original);
     let axis = literal
         .id(offset + 1)
         .and_then(|i| doc.axis(i))
         .ok_or(Invalid("Invalid text placement"))?;
     let matrix = axis.then(transform);
-    let (sx, sy) = (length(matrix.x()), length(matrix.y()));
+    let style_item = style.text_style_id.and_then(|i| doc.entity(i));
+    let style_name = style_item.and_then(style_record).and_then(|r| r.string(0));
+    let box_char = style_item.and_then(|e| e.record("TEXT_STYLE_WITH_BOX_CHARACTERISTICS"));
+    let value = |name| box_char.and_then(|r| characteristic(r, name));
+    let mirror_direction = style_item
+        .and_then(|e| e.record("TEXT_STYLE_WITH_MIRROR"))
+        .and_then(|r| r.parameters.last()?.reference())
+        .and_then(|i| doc.record(i, "AXIS2_PLACEMENT_2D"))
+        .and_then(|r| r.id(2))
+        .and_then(|i| doc.record(i, "DIRECTION"))
+        .and_then(pair);
+    // A rotated label inside a non-uniformly scaled INSERT can be sheared.
+    // Project the transformed up vector onto the baseline and its normal.
+    // Its normal component is the cap height scale, the other is obliquity.
+    // The text rotation is mapped to the placement's direction (KOSDIC
+    // 1.2, Text_string, item 12). The box angle is not another rotation
+    // of that baseline.
+    let mut x = matrix.x();
+    let mut y = matrix.y();
+    // KOSDIC uses the raw pair as horizontal and vertical flags. This
+    // direction must not be normalized, in particular for (1, 1).
+    if let Some([mx, my]) = mirror_direction {
+        if matches!(mx, 0. | 1.) && matches!(my, 0. | 1.) {
+            if mx == 1. {
+                x = mul(x, -1.);
+            }
+            if my == 1. {
+                y = mul(y, -1.);
+            }
+        }
+    }
+    let u = unit(x).ok_or(Invalid("Invalid text baseline"))?;
+    let cross = det(u, y);
+    let (sx, sy) = (length(x), cross.abs());
+    if !sy.is_finite() || sy == 0. {
+        return Err(Invalid("Invalid transformed text height"));
+    }
+    let shear = u[0] * y[0] + u[1] * y[1];
+    let shear = if shear.abs() <= 2. * f64::EPSILON * sy {
+        0.
+    } else {
+        shear
+    };
+    let box_slant = value("BOX_SLANT_ANGLE").unwrap_or(0.);
+    let slant = (shear + sx * box_slant.tan()).atan2(sy);
     let extent = extended
         .and_then(|e| e.parameters.last()?.reference())
         .and_then(|i| doc.record(i, "PLANAR_EXTENT"))
         .and_then(|r| Some([r.number(1)? * sx, r.number(2)? * sy]));
-    let style_item = style.text_style_id.and_then(|i| doc.entity(i));
-    let style_name = style_item
-        .and_then(|e| e.record("TEXT_STYLE"))
-        .and_then(|r| r.string(0));
-    let box_char = style_item.and_then(|e| e.record("TEXT_STYLE_WITH_BOX_CHARACTERISTICS"));
-    let value = |name| box_char.and_then(|r| characteristic(r, name));
     let height = value("BOX_HEIGHT")
         .map(|v| v * sy)
         .filter(|v| *v > 0.)
@@ -131,19 +258,24 @@ pub(super) fn resolve(
         .filter(|v| *v > 0.)
         .map(|v| v * sx / height)
         .unwrap_or(sx / sy);
+    let path = literal
+        .string(offset + 3)
+        .unwrap_or("RIGHT")
+        .to_ascii_lowercase();
+    // Character spacing is a length in the writing direction.
+    let advance_scale = if matches!(path.as_str(), "down" | "up") {
+        sy
+    } else {
+        sx
+    };
     let spacing = style_item
         .and_then(|e| e.record("TEXT_STYLE_WITH_SPACING"))
         .and_then(|r| r.parameters.last()?.number())
-        .map(|n| n * sx);
-    let mirror_direction = style_item
-        .and_then(|e| e.record("TEXT_STYLE_WITH_MIRROR"))
-        .and_then(|r| r.parameters.last()?.reference())
-        .and_then(|i| doc.record(i, "AXIS2_PLACEMENT_2D"))
-        .and_then(|r| r.id(2))
-        .and_then(|i| doc.record(i, "DIRECTION"))
-        .and_then(pair);
+        .map(|n| n * advance_scale);
     if !matrix.is_finite()
+        || !slant.is_finite()
         || !width_factor.is_finite()
+        || width_factor <= 0.
         || extent.is_some_and(|p| !finite(p))
         || spacing.is_some_and(|v| !v.is_finite())
     {
@@ -153,24 +285,27 @@ pub(super) fn resolve(
         name: name.unwrap_or_default().to_owned(),
         attribute,
         text: text.to_owned(),
+        literal: (text != original).then(|| original.to_owned()),
         insert: matrix.origin(),
         height,
         width_factor,
         spacing,
-        slant: value("BOX_SLANT_ANGLE").unwrap_or(0.),
-        rotation: angle(matrix.x()) + value("BOX_ROTATE_ANGLE").unwrap_or(0.),
+        slant,
+        box_slant,
+        box_rotation: value("BOX_ROTATE_ANGLE").unwrap_or(0.),
+        rotation: angle(x),
         alignment: literal
             .string(offset + 2)
             .unwrap_or("baseline left")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
             .to_ascii_lowercase(),
-        path: literal
-            .string(offset + 3)
-            .unwrap_or("RIGHT")
-            .to_ascii_lowercase(),
+        path,
         font: literal.id(offset + 4).and_then(|i| font(doc, i)),
         style_name: style_name.map(str::to_owned),
         extent,
-        mirrored: det(matrix.x(), matrix.y()) < 0.,
+        mirrored: cross < 0.,
         mirror_direction,
         transform: matrix,
     })

@@ -124,13 +124,87 @@ together to keep the line visible. SVG draws arcs with sweeps up to
 `1e-7` radians as chords to avoid spurious loops at nearly coincident
 endpoints. The drawing and DXF retain the arc parameters.
 
-For KOSDIC attribute text, `Text.attribute` holds the tag, prompt,
-visibility and constant flags. Use `include_hidden=True` to inspect
-values marked as hidden. `Text.name` and `Text.extent` retain the source
-name and size. SVG uses the font's cap height for horizontal ASCII labels
-in compatible viewers. A single-character attribute uses its character
-box. When the width of a shorter ASCII value exceeds its character boxes
-and spacing, SVG estimates its width from the tag's average advance.
+### Fonts and text placement
+
+SVG keeps text selectable by default. Korean fallbacks include Dotum,
+Noto Sans CJK KR and Malgun Gothic. Serif and fixed-width faces have
+separate fallback lists. DXF stores the collection file and
+the face together, for example `gulim.ttc` and
+[Dotum](https://learn.microsoft.com/en-us/typography/font-list/dotum).
+The source font stays available as `Text.font`.
+
+Use `font_map` to select a local CSS family for SVG or a font file name
+for IR and DXF. Keys match the source file name, then the stem, ignoring
+case and directories. `*` matches any remaining font.
+
+```python
+import ezkosdic
+
+doc = ezkosdic.readfile("examples/layout.stp")
+doc.write_svg("sheet.svg", font_map={"Dotum.ttf": "Noto Sans CJK KR"})
+doc.write_dxf("sheet.dxf", space="layout", font_map={"Dotum": "malgun.ttf"})
+```
+
+To approximate the TrueType layout in KOSDIC Viewer 1.3.001, use
+`doc.write_svg("viewer.svg", viewer_text=True)`. Rightward single-line
+labels stay selectable. The renderer uses the font's natural advances,
+the character width factor and an em size of 1.4 times the box height.
+It ignores the declared extent and spacing for these labels. The end
+bearing is estimated, so large lettering and substitute fonts can
+still differ. This option leaves SHX paths unchanged.
+
+For vector lettering, install `python -m pip install '.[shx]'` or use
+the `dxf` extra. Supply your own KOSDIC Latin and Korean SHX files.
+The single-stroke pair is `KOSDICES.shx` and `KOSDICHS.shx`. The
+double-stroke pair is `KOSDICED.shx` and `KOSDICHD.shx`.
+
+```python
+doc = ezkosdic.readfile("examples/plate.stp")
+doc.write_svg("strokes.svg", shx_fonts=["KOSDICES.shx", "KOSDICHS.shx"])
+doc.write_dxf("strokes.dxf", font_map={"Standard": "KOSDICES.shx"})
+```
+
+SVG embeds the used stroke paths and keeps the label as its accessible
+name. A missing glyph, missing vertical metrics or an explicit `font_map`
+entry keeps the whole label as live text. No fonts ship with the reader.
+Only the paths passed to `shx_fonts` are opened.
+
+The SHX option accepts one Latin shapes 1.0 file and one CP949 Korean
+BIGFONT, up to 8 MiB each. Glyphs use their own advances and vertical
+instructions. Alignment excludes the final pen-up move. Nested
+sub-shapes are unsupported.
+
+SVG follows the declared right, left, down or up path. Vertical Latin
+and Korean labels keep their glyphs upright. DXF references both files
+when you select either file of a KOSDIC pair. Downward labels use
+a separate [vertical SHX style](https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-DXF/files/GUID-EF68AF7C-13EF-45A1-8175-ED6CE66C8FC9.htm).
+IR retains the original path in metadata. Leftward and upward paths
+and vertical TrueType labels export as horizontal DXF text with a
+diagnostic.
+
+`Text.rotation` follows the placement direction. `Text.slant` includes
+shear from nonuniform scaling, and `Text.mirrored` records reflection
+across the resulting baseline. The style's `box_rotation`, `box_slant`
+and `mirror_direction` are retained separately. IR stores reflection
+in metadata and ezkosdic restores it when writing DXF.
+
+For attribute text, `Text.text` holds the value for this insertion.
+`Text.literal` keeps the original string when it differs. `Text.attribute`
+holds the tag, prompt, visibility and constant flags. Repeated values
+for a tag follow occurrence order. Use `include_hidden=True` to inspect
+hidden values. The original name and extent stay in `Text.name` and
+`Text.extent`.
+
+For `COMPOSITE_TEXT` and `COMPOSITE_TEXT_WITH_EXTENT`, each constituent
+literal becomes a separate text entity with its own placement and font.
+The source identifies both the group (`target_id`) and the individual
+literal (`entity_id`). DXF keeps these lines as separate TEXT entities.
+
+By default, live SVG uses cap height for horizontal labels in compatible browsers.
+Some KOSCAD 1.1 symbols store the attribute tag's width even for a short
+value. The renderer estimates the advance from half-width and full-width
+cells for the library's Dotum spacing convention. Other labels use
+their declared extent, with a correction for oversized attribute tags.
 
 ### Dimensions and leaders
 
@@ -149,8 +223,10 @@ in anonymous blocks. Supported leader paths become `LEADER` entities.
 Their original terminators and text remain separate to preserve placement.
 Declared measurements are also recorded in `EZKOSDIC` XDATA. Incomplete
 annotations retain the available graphics. When the source geometry allows,
-the exporter stores each dimension's text height, arrow size and extension
-line offsets. Only settings shared by all dimensions become drawing defaults.
+the exporter stores each dimension's text style, height, arrow size and
+extension line offsets. A font mapping applies to both the original text
+and the dimension's editable style. Only settings shared by all dimensions
+become drawing defaults.
 CAD applications may regenerate dimension graphics on editing. This option
 does not reconstruct parametric constraints or live object associations.
 
@@ -246,7 +322,9 @@ ezkosdic drawing examples/plate.stp --sheet 15 --view 10 -o drawing.json
 ezkosdic ir examples/plate.stp --no-validate -o plate.json
 ezkosdic dxf examples/plate.stp --flatten -o plate-flat.dxf
 ezkosdic drawing examples/layout.stp --space paper --sheet 80 -o sheet.json
-ezkosdic svg examples/layout.stp -o sheet.svg
+ezkosdic svg examples/layout.stp --font-map "Dotum=Noto Sans CJK KR" -o sheet.svg
+ezkosdic svg examples/layout.stp --viewer-text -o viewer.svg
+ezkosdic svg examples/plate.stp --shx-font KOSDICES.shx --shx-font KOSDICHS.shx -o strokes.svg
 ezkosdic dxf examples/layout.stp --space layout --native-annotations -o sheet.dxf
 ezkosdic dxf examples/layout.stp --space paper --clip-tolerance 0.001 -o flat.dxf
 ezkosdic stp drawing.kos -o extracted.stp
@@ -255,7 +333,8 @@ ezkosdic preview drawing.kos -o thumb.png
 
 JSON goes to stdout unless an output path is supplied. Conversion
 diagnostics and counts go to stderr. Use `--force` to replace an existing
-output. The CLI rejects the input file as the output path.
+output. The CLI rejects the input file as the output path. Repeat
+`--font-map SOURCE=TARGET` to set multiple substitutions for SVG, IR or DXF.
 
 ## Scope
 
@@ -263,11 +342,11 @@ output. The CLI rejects the input file as the output path.
 | --- | --- |
 | Containers | Plain Part 21 with a KOSDIC schema, or one STP member in a single-folder MSZIP cabinet. Optional trailing metadata is compared with the STEP header. |
 | Geometry | Lines, polylines, circles, arcs, ellipses, composite curves, Bézier controls and dot markers. |
-| Text | Position, orientation, extent, style, font reference and Korean content. Actual glyph layout depends on the receiving CAD application. |
+| Text | Korean and Latin text, attribute values, alignment, width, slant, rotation, mirroring, font substitution and optional KOSDIC stroke lettering in SVG. |
 | Fills | Closed solid boundaries, circular bulges, holes and supported line hatches. Elliptical and spline boundaries use sampled geometry with diagnostics. |
 | Annotations | Linear, angular, radial and diameter dimensions, leader and balloon graphics, structured text, terminators and associated measurements when present. |
 | Paper | View and sheet placements, title and border geometry, layer visibility, rectangular and shaped masks, physical plot size, sheet number and revision metadata. |
-| Limitations | Text metrics, mirroring, blanked and integral symbols and sampled curves can differ between renderers. External raster content is unavailable. Open fill loops and malformed geometry are reported. Unsupported records remain accessible through the document. |
+| Limitations | Live text metrics, vertical text, blanked and integral symbols and sampled curves can differ between renderers. DXF skips individual literals containing line breaks. External raster content is unavailable. Open fill loops and malformed geometry are reported. Unsupported records remain accessible through the document. |
 
 Input limits include 128 MiB for both the file and expanded STEP data,
 8 MiB for the header, 400,000 instances and four million preview pixels.
@@ -293,10 +372,20 @@ For optional local corpus checks, replace `examples` with a directory of
 KOSDIC files and add `--compare-stp` to compare every expanded record.
 `--dxf both` validates both export modes against the IR JSON Schema,
 writes temporary DXF files, reopens them with `ezdxf`, checks the emitted
-records and audits the drawings. Add `--layouts` to validate flattened
-sheets, layout names, drawing units, sizes, viewport matrices, masks and
-frozen layers. It also checks SVG dimensions, text and clip references
-for each sheet of positive size.
+records including text placement and font tables, and audits the drawings.
+Add `--layouts` to validate flattened sheets, layout names, drawing units,
+sizes, viewport matrices, masks and frozen layers. It also checks SVG
+dimensions, text and clip references for each sheet of positive size.
+
+To check stroke lettering independently of DXF, use the `shx` extra
+and pass the fonts to the same script.
+
+```sh
+python scripts/check_corpus.py examples --shx-font KOSDICES.shx --shx-font KOSDICHS.shx
+```
+
+The report counts stroke labels, placed glyphs and nonblank labels that
+fell back to live text. It also verifies each label and glyph reference.
 Use `--jobs 4` to run large directories in parallel. The report can
 include local filenames on failure. Keep reports containing private
 information local.

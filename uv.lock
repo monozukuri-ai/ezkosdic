@@ -129,6 +129,9 @@ dxf = [
     { name = "cad2d-ir" },
     { name = "ezdxf" },
 ]
+shx = [
+    { name = "ezdxf" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -145,8 +148,9 @@ dev = [
 requires-dist = [
     { name = "cad2d-ir", marker = "extra == 'dxf'", specifier = ">=0.23.1,<0.24" },
     { name = "ezdxf", marker = "extra == 'dxf'", specifier = ">=1.4,<2" },
+    { name = "ezdxf", marker = "extra == 'shx'", specifier = ">=1.4,<2" },
 ]
-provides-extras = ["dxf"]
+provides-extras = ["dxf", "shx"]
 
 [package.metadata.requires-dev]
 dev = [
