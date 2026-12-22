@@ -16,8 +16,11 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 import ezkosdic
+
+_MM = {"um": 0.001, "mm": 1.0, "cm": 10.0, "m": 1000.0, "km": 1e6}
 
 
 def close(a: float, b: float) -> bool:
@@ -53,6 +56,8 @@ def check_item(row: dict[str, Any], item: Any) -> None:
         a, b = row["start_angle"], row["end_angle"]
         if not row["ccw"]:
             a, b = b, a
+        if a != b and attrs.start_angle == attrs.end_angle:
+            raise ValueError("DXF collapsed an arc to equal angles")
         if not all(
             close(0, math.remainder(u - v, 360))
             for u, v in [(a, attrs.start_angle), (b, attrs.end_angle)]
@@ -62,6 +67,8 @@ def check_item(row: dict[str, Any], item: Any) -> None:
         start, end = row["start_param"], row["end_param"]
         if not row["ccw"]:
             start, end = end, start
+        if start != end and attrs.start_param == attrs.end_param:
+            raise ValueError("DXF collapsed an ellipse to equal parameters")
         if not (
             close(start, attrs.start_param)
             and close(end, attrs.end_param)
@@ -138,6 +145,27 @@ def check_dxf(result: ezkosdic.IRResult, path: Path) -> None:
         raise ValueError(f"DXF writer returned {len(out.warnings)} warnings")
     path.write_bytes(out.data)
     dxf = ezdxf.readfile(path)
+    header = document["header"]
+    if header["units"] == "custom":
+        expected_units = {0.001: 13, 1e6: 7}[header["unit_scale_to_mm"]]
+    else:
+        expected_units = {"unknown": 0, "mm": 4, "cm": 5, "m": 6}[header["units"]]
+    if dxf.header["$INSUNITS"] != expected_units:
+        raise ValueError("DXF drawing unit mismatch")
+    meta = document["source"]["metadata"]
+    if meta.get("space") == "paper":
+        (source_sheet,) = meta["sheets"]
+        size = source_sheet["size"]
+        factor = _MM.get(source_sheet["unit"])
+        if size and min(size) > 0 and factor:
+            if (
+                dxf.header["$TILEMODE"] != 1
+                or not match_pair(size, dxf.header["$LIMMAX"])
+                or not match_pair([s * factor for s in size], dxf.header["$PLIMMAX"])
+            ):
+                raise ValueError("Flattened sheet print limits mismatch")
+        elif not any(d.code == "default-dxf-paper" for d in out.diagnostics):
+            raise ValueError("Missing diagnostic for default print size")
     if (
         not len(dxf.modelspace())
         and not document.get("layouts")
@@ -204,6 +232,74 @@ def check_dxf(result: ezkosdic.IRResult, path: Path) -> None:
         raise ValueError(
             f"DXF audit found {len(audit.errors)} errors and {len(audit.fixes)} repairs"
         )
+
+
+def check_svg(doc: ezkosdic.Document, sheet: ezkosdic.Sheet) -> None:
+    """Reparse the sheet and compare its live text and viewport masks."""
+    assert sheet.size is not None
+    root = ElementTree.fromstring(doc.to_svg(sheet_id=sheet.id))
+    box = [float(x) for x in root.attrib["viewBox"].split()]
+    group = root.find("{*}g")
+    if group is None:
+        raise ValueError("Missing SVG sheet")
+    transform = group.attrib["transform"]
+    units = (
+        float(transform[6 : transform.index(")")])
+        if transform.startswith("scale(")
+        else 1.0
+    )
+    if (
+        box[:2] != [0, 0]
+        or len(box) != 4
+        or not all(
+            math.isclose(actual, original * units, rel_tol=2e-10)
+            for original, actual in zip(sheet.size, box[2:])
+        )
+    ):
+        raise ValueError("SVG viewBox mismatch")
+    scale = _MM.get(sheet.unit) if sheet.unit is not None else None
+    if scale:
+        for attr, length in zip(("width", "height"), sheet.size):
+            size = root.attrib[attr]
+            if not size.endswith("mm") or not math.isclose(
+                float(size[:-2]), length * scale, rel_tol=2e-10
+            ):
+                raise ValueError("SVG physical size mismatch")
+    # SVG retains uncut objects, including labels completely outside the view.
+    paper = doc.to_paper(sheet_id=sheet.id, clip=False)
+    labels = [
+        e.geometry for e in paper.entities if isinstance(e.geometry, ezkosdic.Text)
+    ]
+    nodes = root.findall(".//{*}text")
+    if len(nodes) != len(labels):
+        raise ValueError("SVG text count mismatch")
+    for node, label in zip(nodes, labels):
+        if label.text.isprintable() and "".join(node.itertext()) != label.text:
+            raise ValueError("SVG label mismatch")
+    masks = {el.attrib["id"] for el in root.findall(".//{*}clipPath")}
+    expected = sum(
+        int(v.window_clip and v.window is not None) + bool(v.boundary)
+        for v in paper.views
+    )
+    if units != 1.0:
+        # A single-axis symbol may use rescaled SVG units and no masks.
+        # Independently verify that no cut or shape boundary was lost.
+        placed = doc.to_paper(sheet_id=sheet.id)
+        if (
+            placed.clipped_count
+            or placed.outside_count
+            or any(v.boundary for v in paper.views)
+            or paper.entities != placed.entities
+            or not all(e.kind == "line" for e in placed.entities)
+        ):
+            raise ValueError("SVG normalization lost a camera cut")
+        expected = 0
+    if len(masks) != expected:
+        raise ValueError("SVG clip path count mismatch")
+    targets = {f"url(#{key})" for key in masks}
+    for group in root.findall(".//*[@clip-path]"):
+        if group.attrib["clip-path"] not in targets:
+            raise ValueError("Broken SVG clip path reference")
 
 
 def check_stp(doc: ezkosdic.Document) -> None:
@@ -294,6 +390,12 @@ def _check_files(
                         paper_outside=paper.outside_count,
                     )
                     diagnostics.update("paper: " + d.code for d in paper.diagnostics)
+                    for sheet in paper.sheets:
+                        if sheet.size and min(sheet.size) > 0:
+                            check_svg(doc, sheet)
+                            totals["svg_sheets"] += 1
+                        else:
+                            totals["svg_missing_size"] += 1
                     selections = [
                         ("layout", None),
                         *(("paper", s.id) for s in paper.sheets),
@@ -431,7 +533,7 @@ def main() -> int:
     parser.add_argument(
         "--layouts",
         action="store_true",
-        help="Check each flattened sheet and the native DXF paper layouts",
+        help="Check each flattened sheet, SVG and native DXF paper layout",
     )
     parser.add_argument(
         "--jobs", type=int, default=1, help="Parallel workers for large directories"

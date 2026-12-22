@@ -2,12 +2,52 @@ use serde::Serialize;
 
 use super::math::*;
 use super::{Problem::Invalid, ShapeResult, Style};
-use crate::{Document, Record, Value};
+use crate::{Document, Entity, Record, Value};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TextAttribute {
+    pub tag: String,
+    pub prompt: String,
+    pub visible: bool,
+    pub constant: bool,
+}
+
+// The occurrence marks the special entity. Only its literal's name
+// contains the tag, prompt and flags (KOSDIC 1.2, Attribute_text_string).
+pub(super) fn attribute(occurrence: &str, target: &Entity) -> Option<TextAttribute> {
+    let (_, marker) = occurrence.rsplit_once(';')?;
+    if !marker.eq_ignore_ascii_case("Attribute_text_string") {
+        return None;
+    }
+    let name = if target.complex {
+        target.record("REPRESENTATION_ITEM")
+    } else {
+        target
+            .record("TEXT_LITERAL_WITH_EXTENT")
+            .or_else(|| target.record("TEXT_LITERAL"))
+    }?
+    .string(0)?;
+    let (fields, constant) = name.rsplit_once(';')?;
+    let (fields, visible) = fields.rsplit_once(';')?;
+    let (tag, prompt) = fields.split_once(';')?;
+    let flag = |s: &str| match s {
+        "T" => Some(true),
+        "F" => Some(false),
+        _ => None,
+    };
+    Some(TextAttribute {
+        tag: tag.to_owned(),
+        prompt: prompt.to_owned(),
+        visible: flag(visible)?,
+        constant: flag(constant)?,
+    })
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Text {
     pub text: String,
     pub name: String,
+    pub attribute: Option<TextAttribute>,
     pub insert: Point,
     pub height: f64,
     pub width_factor: f64,
@@ -46,6 +86,7 @@ pub(super) fn resolve(
     id: u64,
     transform: Transform,
     style: &Style,
+    attribute: Option<TextAttribute>,
 ) -> ShapeResult<Text> {
     let item = doc.entity(id).ok_or(Invalid("Missing text literal"))?;
     let extended = item.record("TEXT_LITERAL_WITH_EXTENT");
@@ -110,6 +151,7 @@ pub(super) fn resolve(
     }
     Ok(Text {
         name: name.unwrap_or_default().to_owned(),
+        attribute,
         text: text.to_owned(),
         insert: matrix.origin(),
         height,

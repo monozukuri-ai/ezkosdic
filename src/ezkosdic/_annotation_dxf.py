@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections import defaultdict
+from functools import partial
 from typing import Any
 
 from .document import Diagnostic
@@ -129,6 +130,86 @@ def _dimension_data(group: Row, parts: dict[str, list[Row]]) -> Row | None:
     }
 
 
+def _common(values: list[float]) -> float | None:
+    if values and all(math.isclose(v, values[0], abs_tol=1e-12) for v in values):
+        return values[0]
+    return None
+
+
+def _extension_style(attrs: Row, lines: list[Row]) -> Row:
+    """Recover editable linear dimension offsets only for aligned pairs."""
+    if attrs["dimtype"] & 15 or len(lines) != 2:
+        return {}
+    angle = math.radians(attrs["angle"])
+    c, s = math.cos(angle), math.sin(angle)
+    refs = [attrs["defpoint2"], attrs["defpoint3"]]
+    offsets, overshoots = [], []
+
+    def along(p: list[float], q: list[float]) -> float:
+        return abs(c * (p[0] - q[0]) + s * (p[1] - q[1]))
+
+    for line in lines:
+        if line["kind"] != "LINE":
+            return {}
+        p, q = line["p1"], line["p2"]
+
+        ref = min(refs, key=partial(along, p))
+        refs.remove(ref)
+        target = attrs["defpoint"]
+        height = c * (target[1] - ref[1]) - s * (target[0] - ref[0])
+        eps = 1e-9 * max(abs(height), math.dist(p, q))
+        if abs(height) <= eps or along(p, ref) > eps or along(p, q) > eps:
+            return {}
+        sign = math.copysign(1.0, height)
+        a, b = sorted(
+            sign * (c * (pt[1] - ref[1]) - s * (pt[0] - ref[0])) for pt in (p, q)
+        )
+        if a < -eps or a > abs(height) + eps or b < abs(height) - eps:
+            return {}
+        offsets.append(max(0.0, a))
+        overshoots.append(max(0.0, b - abs(height)))
+    return {
+        key: v
+        for key, pair in (("dimexo", offsets), ("dimexe", overshoots))
+        if (v := _common(pair)) is not None
+    }
+
+
+def _dimension_style(
+    attrs: Row, group: Row, parts: dict[str, list[Row]], label: Row | None
+) -> Row:
+    style = _extension_style(attrs, parts.get("extension_line", []))
+    if label:
+        style["dimtxt"] = label["height"]
+    # Predefined KOSDIC arrowheads extend 7.5 units along the symbol's
+    # local x axis. The transform already includes camera or block scale.
+    arrows = [p for p in group["parts"] if p["role"] == "terminator" and p["enabled"]]
+    sizes = []
+    for part in arrows:
+        if (
+            part["symbol"]
+            not in {"filled arrow", "unfilled arrow", "blanked arrow", "open arrow"}
+            or not part["transform"]
+        ):
+            break
+        sizes.append(7.5 * math.hypot(*part["transform"][:2]))
+    else:
+        size = _common(sizes)
+        if size and math.isfinite(size):
+            style["dimasz"] = size
+    return style
+
+
+def dimension_defaults(doc: Any) -> None:
+    """Support readers which regenerate all dimensions from the DXF header."""
+    styles = [d.override().dimstyle_attribs for d in doc.query("DIMENSION")]
+    for key in ("dimasz", "dimtxt", "dimexo", "dimexe"):
+        if styles and all(key in s for s in styles):
+            value = _common([s[key] for s in styles])
+            if value is not None:
+                doc.header["$" + key.upper()] = value
+
+
 def _dimension(space: Any, rows: list[tuple[Row, Any]], group: Row) -> bool:
     parts: dict[str, list[Row]] = defaultdict(list)
     for row, _ in rows:
@@ -163,10 +244,18 @@ def _dimension(space: Any, rows: list[tuple[Row, Any]], group: Row) -> bool:
         attrs.update(text=" ", text_midpoint=attrs["defpoint"])
     # Retain the original strokes, label, tolerance text, terminators and
     # fills in an anonymous graphics block without a DIMSTYLE regeneration.
-    dimension = space.new_entity(
-        "DIMENSION", dxfattribs={**_props(rows[0][1]), **attrs}
-    )
+    # The first stroke may be a separately frozen extension line.
+    # Keep the callout on its own layer and each stroke on its own layer.
+    props = _props(rows[0][1])
+    if "layer" in group:
+        props["layer"] = group["layer"]
+    dimension = space.new_entity("DIMENSION", dxfattribs={**props, **attrs})
     _source(dimension, group)
+    overrides = _dimension_style(attrs, group, parts, text)
+    if overrides:
+        style = dimension.override()
+        style.update(overrides)
+        style.commit()
     for _, entity in rows:
         space.move_to_layout(entity, block)
     return True

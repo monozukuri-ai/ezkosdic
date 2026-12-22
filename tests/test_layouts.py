@@ -75,7 +75,11 @@ def test_multiple_sheets_duplicate_names_and_missing_size():
     assert pages[1]["metadata"]["kosdic"]["sheet"]["revision"] == "rev2"
     assert "paper" not in pages[2]
     assert "missing-paper-size" in {d.code for d in result.diagnostics}
-    dx = reopen(result.to_dxf())
+    dxf = result.to_dxf()
+    assert [d.entity_id for d in dxf.diagnostics if d.code == "default-dxf-paper"] == [
+        202
+    ]
+    dx = reopen(dxf)
     assert len(dx.modelspace()) == 1 and len(dx.layouts) == 4
     assert dx.layout("Main (2)").dxf.paper_width == 300.0
     assert [p.dxf.taborder for p in dx.layouts if p.name != "Model"] == [1, 2, 3]
@@ -334,6 +338,12 @@ def test_dimension_text_and_geometric_measurement_in_a_scaled_block(
         measurement
     )
     assert json.loads(dim.get_xdata("EZKOSDIC")[2].value)["value"] == 0.0
+    scale = measurement / 60.0
+    style = dim.override().dimstyle_attribs
+    assert style["dimtxt"] == pytest.approx(3.0 * scale)
+    assert style["dimasz"] == pytest.approx(3.75 * scale)
+    assert style["dimexe"] == pytest.approx(2.0 * scale)
+    assert dx.header["$DIMASZ"] == pytest.approx(3.75 * scale)
     if space != "paper" and blocks:
         assert dx.modelspace().query("INSERT")[0].dxf.xscale == 0.001
 
@@ -373,6 +383,10 @@ def test_paper_and_model_dimension_instances_do_not_share_reference_points():
     assert local.get_measurement() == 60
     assert stretched.get_measurement() == 120
     assert local.dxf.text == stretched.dxf.text == "60 REF"
+    assert local.override().dimstyle_attribs["dimasz"] == 3.75
+    assert stretched.override().dimstyle_attribs["dimasz"] == 7.5
+    assert doc.header.get("$DIMASZ") is None
+    assert doc.header["$DIMTXT"] == 3.0
 
 
 def test_leader_strokes_survive_dimstyle_defaults():
@@ -421,3 +435,333 @@ def test_disjoint_clip_regions_reuse_one_model_with_two_viewports():
         assert tuple(
             v.get_transformation_matrix().transform((3, 5, 0))
         ) == pytest.approx((3, 5, 0))
+
+
+def test_view_selection_omits_unrelated_sheets_and_keeps_repeat_placements():
+    extra = (
+        LINE
+        + VIEWS
+        + """
+    #201=DRAWING_SHEET_REVISION('Second',(#58,#59),#9,'rev2');
+    #202=PRESENTATION_SIZE(#201,#4);
+    """
+    )
+    d = kos.loads(scene(extra))
+    assert [s.id for s in d.to_paper(view_id=56).sheets] == [201]
+    assert len(d.to_ir(space="paper", view_id=56).document["entities"]) == 2
+    assert "<svg" in d.to_svg(view_id=56)
+    dx = reopen(d.to_dxf(space="layout", view_id=56))
+    assert dx.layouts.names() == ["Model", "Second"]
+    assert dx.layout().name == "Second" and len(cameras(dx.layout())) == 2
+    both = kos.loads(scene(extra, extra_sheet=",#58"))
+    assert [s.id for s in both.to_paper(view_id=56).sheets] == [15, 201]
+    with pytest.raises(ValueError, match="Select one"):
+        both.to_svg(view_id=56)
+    with pytest.raises(ValueError, match="view not found"):
+        d.to_paper(sheet_id=15, view_id=56)
+
+
+@pytest.mark.parametrize("space", ["model", "paper", "layout"])
+@pytest.mark.parametrize(
+    ("prefix", "code", "factor"),
+    [
+        (b".MICRO.", 13, 0.001),
+        (b".MILLI.", 4, 1),
+        (b".CENTI.", 5, 10),
+        (b"$", 6, 1000),
+        (b".KILO.", 7, 1e6),
+    ],
+)
+def test_dxf_header_keeps_model_units_and_paper_uses_mm(space, prefix, code, factor):
+    doc = kos.loads(scene(LINE).replace(b".MILLI.", prefix))
+    result = doc.to_ir(space=space, preserve_blocks=False)
+    dx = reopen(result.to_dxf())
+    assert dx.header["$INSUNITS"] == code
+    assert dx.modelspace().query("LINE")[0].dxf.end == (3.0, 4.0, 0.0)
+    if space == "layout":
+        assert dx.layout().dxf.paper_width == pytest.approx(120 * factor)
+        assert cameras(dx.layout())[0].get_scale() == pytest.approx(factor)
+    if space == "paper":
+        assert dx.header["$TILEMODE"] == 1 and not cameras(dx.layout())
+        assert dx.header["$LIMMAX"] == (120, 80)
+        assert dx.header["$PLIMMIN"] == (0, 0)
+        assert dx.header["$PLIMMAX"] == pytest.approx((120 * factor, 80 * factor))
+        assert dx.header["$EXTMAX"] == (3, 4, 0)
+        msp = dx.modelspace().dxf
+        assert msp.paper_width == pytest.approx(120 * factor)
+        assert msp.paper_height == pytest.approx(80 * factor)
+        assert msp.plot_type == 2
+        assert msp.scale_numerator / msp.scale_denominator == pytest.approx(factor)
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_flattened_insert_inherits_view_specific_layer_freeze(auto):
+    extra = (
+        LINE
+        + VIEWS
+        + """
+    #201=PRESENTATION_LAYER_ASSIGNMENT('Frames',$,(#25));
+    #202=LAYER_PROPERTIES(.F.,(#56),2,#201,.T.,.T.);
+    #203=DIRECTION('',(1.,1.));
+    #204=AXIS2_PLACEMENT_2D('',#1,#203);
+    """
+    )
+    data = scene(
+        extra,
+        root="#25,#101",
+        extra_sheet=",#58",
+        origin="#204" if auto else "#4",
+        scale="2.,1." if auto else "1.,1.",
+    )
+    doc = kos.loads(data)
+    result = doc.to_ir(space="layout", preserve_blocks=auto)
+    assert ("flattened-blocks" in {d.code for d in result.diagnostics}) == auto
+    dx = reopen(result.to_dxf())
+    a, b = cameras(dx.layout())
+    assert not dx.modelspace().query("INSERT")
+    assert len(dx.modelspace().query("LINE")) == 2
+    assert not a.frozen_layers
+    assert "Edges" not in b.frozen_layers
+    frozen = [e.dxf.layer in b.frozen_layers for e in dx.modelspace().query("LINE")]
+    assert frozen == [True, False]
+    assert [item.source.view_id for item in doc.to_paper().entities] == [10, 10, 56]
+
+
+def test_koscad_zero_view_axis_with_distinct_model_image_and_sheet_frames():
+    data = (
+        scene(
+            LINE
+            + """
+    #200=CARTESIAN_POINT('',(8.,12.));
+    #201=AXIS2_PLACEMENT_2D('',#200,#2);
+    #202=PLANAR_BOX('',60.,40.,#201);
+    #203=DIRECTION('',(0.,0.));
+    #204=AXIS2_PLACEMENT_2D('',#1,#203);
+    #205=CARTESIAN_POINT('',(2.,3.));
+    #206=AXIS2_PLACEMENT_2D('',#205,#2);
+    #207=PLANAR_BOX('',6.,4.,#206);
+    #208=CARTESIAN_POINT('',(1.,1.));
+    #209=AXIS2_PLACEMENT_2D('',#208,#2);
+    #210=PLANAR_BOX('',200.,100.,#209);
+    """,
+            origin="#3",
+        )
+        .replace(b"#4,.T.,#5", b"#207,.T.,#5")
+        .replace(b"#12,#4", b"#12,#202")
+        .replace(b"#3,#10", b"#204,#10")
+        .replace(b"#13,#3", b"#13,#201")
+        .replace(b"#15,#4", b"#15,#210")
+    )
+    d = kos.loads(data)
+    dr = d.to_paper()
+    assert not dr.diagnostics
+    assert dr.views[0].window == ((7, 11), (67, 11), (67, 51), (7, 51))
+    assert dr.views[0].model_to_paper == (10, 0, 0, 10, -13, -19)
+    assert dr.entities[0].geometry.end == (17, 21)
+    dx = reopen(d.to_dxf(space="layout"))
+    (v,) = cameras(dx.layout())
+    assert v.get_scale() == 10
+    assert tuple(v.get_transformation_matrix().transform((3, 4, 0))) == pytest.approx(
+        (17, 21, 0)
+    )
+    svg = ElementTree.fromstring(d.to_svg())
+    line = svg.find(".//{*}path[@data-entity='100']")
+    assert line is not None and line.get("d") == "M-13 -19L17 21"
+
+
+@pytest.mark.parametrize("keep", [True, False])
+@pytest.mark.parametrize("freeze_group", [True, False])
+def test_dimension_and_extension_layer_freezes_are_independent(keep, freeze_group):
+    data = scene(
+        DIMENSION
+        + VIEWS
+        + """
+    #201=PRESENTATION_LAYER_ASSIGNMENT('Extensions',$,(#102,#103));
+    #202=LAYER_PROPERTIES(.F.,$,2,#201,.T.,.T.);
+    """,
+        extra_sheet=",#58",
+    )
+    if freeze_group:
+        data = data.replace(b".F.,$,1,#37", b".F.,(#56),1,#37")
+    else:
+        data = data.replace(b".F.,$,2,#201", b".F.,(#56),2,#201")
+    d = kos.loads(data)
+    dx = reopen(d.to_dxf(space="layout", preserve_blocks=keep, native_annotations=True))
+    (dim,) = dx.query("DIMENSION")
+    assert dim.dxf.layer == "Edges"
+    assert dim.get_measurement() == 60
+    normal, detail = cameras(dx.layout())
+    assert normal.frozen_layers == []
+    assert (dim.dxf.layer in detail.frozen_layers) == freeze_group
+    first = dim.get_geometry_block().query("LINE")[0]
+    assert first.dxf.layer in detail.frozen_layers
+    roles = {e.source.role for e in d.to_paper().entities if e.source.view_id == 56}
+    assert roles == (
+        set() if freeze_group else {"dimension_line", "text", "terminator"}
+    )
+
+
+def test_flattened_nested_layer_freezing_does_not_hide_a_named_sibling():
+    data = scene(
+        LINE
+        + VIEWS
+        + """
+    #201=PRESENTATION_LAYER_ASSIGNMENT('Frame',$,(#25));
+    #202=LAYER_PROPERTIES(.F.,(#10),2,#201,.T.,.T.);
+    #203=PRESENTATION_LAYER_ASSIGNMENT('KOSDIC_1_Edges',$,(#204));
+    #204=STYLED_ITEM('KOSDIC_1_Edges',(#35),#100);
+    #205=LAYER_PROPERTIES(.F.,$,3,#203,.T.,.T.);
+    #206=DRAUGHTING_MODEL('Nested',(#25),#9);
+    #207=REPRESENTATION_MAP(#3,#206);
+    #208=MAPPED_ITEM('',#207,#23);
+    #209=STYLED_ITEM('Outer',(#35),#208);
+    #210=PRESENTATION_LAYER_ASSIGNMENT('Outer',$,(#209));
+    #211=LAYER_PROPERTIES(.F.,(#56),4,#210,.T.,.T.);
+    """,
+        root="#209,#204",
+        extra_sheet=",#58",
+    )
+    doc = kos.loads(data)
+    dx = reopen(doc.to_dxf(space="layout", preserve_blocks=False))
+    names = [e.dxf.layer for e in dx.modelspace().query("LINE")]
+    assert len(set(names)) == 2 and names[1] == "KOSDIC_1_Edges"
+    for v in cameras(dx.layout()):
+        assert names[0] in v.frozen_layers and names[1] not in v.frozen_layers
+    assert [e.source.item_id for e in doc.to_paper().entities] == [204, 204]
+
+
+@pytest.mark.parametrize("space", ["model", "paper", "layout"])
+@pytest.mark.parametrize("blocks", [True, False])
+def test_invisible_attribute_is_absent_from_dxf_with_its_sibling_visible(space, blocks):
+    body = (
+        LINE
+        + """
+    #201=ANNOTATION_TEXT_OCCURRENCE('Edges;T;Attribute_text_string',(#35),#202);
+    #202=TEXT_LITERAL_WITH_EXTENT('CODE;Caption;F;T','SECRET',#3,'baseline left',.RIGHT.,#203,#204);
+    #203=PRE_DEFINED_TEXT_FONT('sans-serif');
+    #204=PLANAR_EXTENT('',12.,2.);
+    """
+    )
+    doc = kos.loads(scene(body, items="#101,#201"))
+    dx = reopen(doc.to_dxf(space=space, preserve_blocks=blocks))
+    assert not dx.query("TEXT")
+    assert len(dx.query("LINE")) == 1
+    assert "SECRET" not in doc.to_svg()
+
+
+def test_svg_uses_the_character_box_for_a_short_attribute_and_keeps_source_extent():
+    body = """
+    #101=ANNOTATION_TEXT_OCCURRENCE('Edges;T;Attribute_text_string',(#102),#103);
+    #102=PRESENTATION_STYLE_ASSIGNMENT((#104));
+    #103=TEXT_LITERAL_WITH_EXTENT('TITLE_FIELD;Type;T;F','S',#3,'middleline centre',.RIGHT.,#105,#106);
+    #104=(TEXT_STYLE('Label',#107)TEXT_STYLE_WITH_BOX_CHARACTERISTICS((BOX_HEIGHT(0.0035),BOX_WIDTH(0.0028)))TEXT_STYLE_WITH_SPACING(LENGTH_MEASURE(0.001)));
+    #105=PRE_DEFINED_TEXT_FONT('sans-serif');
+    #106=PLANAR_EXTENT('',0.031,0.0035);
+    #107=TEXT_STYLE_FOR_DEFINED_FONT(#30);
+    """
+    d = kos.loads(scene(body))
+    (item,) = d.to_drawing().entities
+    assert item.geometry.extent == (0.031, 0.0035)
+    assert item.geometry.attribute.tag == "TITLE_FIELD"
+    root = ElementTree.fromstring(d.to_svg())
+    node = root.find(".//{*}text")
+    assert node is not None and node.text == "S"
+    assert "textLength" not in node.attrib and "letter-spacing" not in node.attrib
+    assert node.get("style") == "font-size-adjust:cap-height 1"
+    assert node.get("dominant-baseline") == "alphabetic"
+    assert float(node.get("y")) == float(node.get("font-size")) / 2
+    assert node.get("transform").endswith(" scale(3.5e-05) scale(0.8 1)")
+
+
+def test_svg_dimension_retains_explicit_advance_and_anchor_under_scaling():
+    doc = kos.readfile(DEMO)
+    nodes = ElementTree.fromstring(doc.to_svg()).findall(".//{*}text")
+    label = next(n for n in nodes if n.text == "60")
+    assert label.get("text-anchor") == "middle"
+    assert label.get("transform") == "matrix(1 0 0 -1 64 115.7) scale(0.035)"
+    assert float(label.get("textLength")) * 0.035 == pytest.approx(4.2)
+    assert float(label.get("font-size")) * 0.035 == pytest.approx(3.5)
+
+
+@pytest.mark.parametrize(("source_width", "expected"), [(18.0, 6.0), (4.0, 4.0)])
+def test_svg_attribute_advance_corrects_only_oversized_tag_widths(
+    source_width, expected
+):
+    body = f"""
+    #101=ANNOTATION_TEXT_OCCURRENCE('Edges;T;Attribute_text_string',(#102),#103);
+    #102=PRESENTATION_STYLE_ASSIGNMENT((#104));
+    #103=TEXT_LITERAL_WITH_EXTENT('REV_NO;Revision;T;F','02',#3,'middleline right',.RIGHT.,#105,#106);
+    #104=(TEXT_STYLE('Label',#107)TEXT_STYLE_WITH_BOX_CHARACTERISTICS((BOX_HEIGHT(4.),BOX_WIDTH(4.)))TEXT_STYLE_WITH_SPACING(LENGTH_MEASURE(1.)));
+    #105=PRE_DEFINED_TEXT_FONT('sans-serif');
+    #106=PLANAR_EXTENT('',{source_width},4.);
+    #107=TEXT_STYLE_FOR_DEFINED_FONT(#30);
+    """
+    d = kos.loads(scene(body))
+    (item,) = d.to_drawing().entities
+    assert item.geometry.extent == (source_width, 4.0)
+    node = ElementTree.fromstring(d.to_svg()).find(".//{*}text")
+    assert node.text == "02" and node.get("text-anchor") == "end"
+    assert node.get("dx") == "0 25" and "letter-spacing" not in node.attrib
+    assert float(node.get("textLength")) * 0.04 == pytest.approx(expected)
+    original = kos.loads(scene(body.replace(";Attribute_text_string", "")))
+    text = ElementTree.fromstring(original.to_svg()).find(".//{*}text")
+    assert float(text.get("textLength")) * 0.04 == pytest.approx(source_width)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_flattened_assembly_reopens_in_model_space_with_physical_plot_limits(native):
+    doc = kos.readfile(DEMO)
+    result = doc.to_dxf(space="paper", native_annotations=native)
+    dx = reopen(result)
+    assert dx.header["$TILEMODE"] == 1
+    assert dx.header["$LIMMAX"] == dx.header["$PLIMMAX"] == (210.0, 148.0)
+    assert dx.header["$EXTMIN"] == (5.0, 5.0, 0.0)
+    assert dx.header["$EXTMAX"] == (205.0, 143.0, 0.0)
+    assert not cameras(dx.layout())
+    assert len(dx.modelspace().query("DIMENSION")) == (2 if native else 0)
+    assert len(dx.modelspace().query("LEADER")) == int(native)
+    assert not any(d.code == "default-dxf-paper" for d in result.diagnostics)
+
+
+def test_missing_print_size_is_reported_for_flattened_dxf():
+    doc = kos.loads(scene(LINE).replace(b"#16=PRESENTATION_SIZE(#15,#4);", b""))
+    result = doc.to_dxf(space="paper")
+    assert [
+        d.entity_id for d in result.diagnostics if d.code == "default-dxf-paper"
+    ] == [15]
+    (line,) = reopen(result).modelspace().query("LINE")
+    assert line.dxf.end == (3, 4, 0)
+
+
+def test_uniform_dimension_style_defaults_and_distinct_extension_offsets():
+    dx = reopen(kos.readfile(DEMO).to_dxf(space="paper", native_annotations=True))
+    dims = list(dx.modelspace().query("DIMENSION"))
+    assert dx.header["$DIMASZ"] == 4.125
+    assert dx.header["$DIMTXT"] == 3.5
+    assert dx.header["$DIMEXE"] == 2
+    for dim in dims:
+        style = dim.override().dimstyle_attribs
+        assert style["dimasz"] == 4.125
+        assert style["dimtxt"] == 3.5
+        assert style["dimexe"] == 2
+        assert dim.has_xdata("EZKOSDIC")
+    assert [d.override().dimstyle_attribs["dimexo"] for d in dims] == [11.0, 1.0]
+    assert dx.header.get("$DIMEXO") is None
+
+
+def test_mixed_arrow_sizes_keep_source_graphics_without_a_common_arrow_length():
+    doc = kos.loads(scene(DIMENSION.replace("#119,0.5,0.5", "#119,0.9,0.9")))
+    dx = reopen(doc.to_dxf(native_annotations=True))
+    (dim,) = dx.query("DIMENSION")
+    assert len(dim.get_geometry_block().query("HATCH")) == 2
+    assert "dimasz" not in dim.override().dimstyle_attribs
+    assert dx.header.get("$DIMASZ") is None
+
+
+@pytest.mark.parametrize("arrow", ["filled dot", "blanked box", "slash"])
+def test_non_arrow_terminators_do_not_receive_arrow_length(arrow):
+    doc = kos.loads(scene(DIMENSION.replace("filled arrow", arrow)))
+    dx = reopen(doc.to_dxf(native_annotations=True))
+    (dim,) = dx.query("DIMENSION")
+    assert "dimasz" not in dim.override().dimstyle_attribs
+    assert dx.header.get("$DIMASZ") is None

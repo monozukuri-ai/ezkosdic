@@ -17,7 +17,7 @@ pub use annotations::{AnnotationPart, Callout, Measurement};
 pub use math::{Point, Transform};
 use serde::Serialize;
 pub use style::{HatchLine, Layer, Style};
-pub use text::Text;
+pub use text::{Text, TextAttribute};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -229,3 +229,59 @@ def test_shear_is_reported_and_flattened_with_accurate_endpoints(tmp_path):
     doc.write_dxf(path)
     (line,) = ezdxf.readfile(path).modelspace()
     assert line.dxf.end.isclose((14 / math.sqrt(2), 3 / math.sqrt(2), 0))
+
+
+def test_clipped_arc_does_not_round_to_equal_dxf_angles(tmp_path):
+    # At x=0 the first visible sliver ends at 120 degrees. A 12-significant-
+    # digit writer rounds both ends to 120, losing the directed interval.
+    doc = kos.loads(
+        scene("""
+    #100=CIRCLE('',#104,10.);
+    #101=STYLED_ITEM('Edges',(#35),#102);
+    #102=TRIMMED_CURVE('',#100,(PARAMETER_VALUE(2.0943951023881953)),(PARAMETER_VALUE(4.4)),.T.,.PARAMETER.);
+    #103=CARTESIAN_POINT('',(5.,20.));
+    #104=AXIS2_PLACEMENT_2D('',#103,#2);
+    """)
+    )
+    small, rest = doc.to_paper().entities
+    assert 0 < small.geometry.sweep < 1e-11
+    assert rest.geometry.sweep > 0.2
+    path = tmp_path / "clip.dxf"
+    doc.write_dxf(path, space="paper")
+    first, second = ezdxf.readfile(path).modelspace().query("ARC")
+    assert first.dxf.start_angle == math.degrees(small.geometry.start_angle)
+    assert first.dxf.end_angle == math.degrees(small.geometry.end_angle)
+    assert first.dxf.start_angle < first.dxf.end_angle
+    assert second.dxf.start_angle == pytest.approx(240.0)
+
+
+@pytest.mark.parametrize("blocks", [True, False])
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("ellipse", [True, False])
+def test_short_signed_conics_keep_their_dxf_parameters(
+    tmp_path, blocks, direction, ellipse
+):
+    start = 2.5
+    end = start + direction * 2e-12
+    curve = "ELLIPSE('',#3,4.,2.)" if ellipse else "CIRCLE('',#3,4.)"
+    doc = kos.loads(
+        scene(f"""
+    #100={curve};
+    #101=STYLED_ITEM('Edges',(#35),#102);
+    #102=TRIMMED_CURVE('',#100,(PARAMETER_VALUE({start})),(PARAMETER_VALUE({end})),
+        .{"T" if direction > 0 else "F"}.,.PARAMETER.);
+    """)
+    )
+    path = tmp_path / "short.dxf"
+    doc.write_dxf(path, preserve_blocks=blocks)
+    cad = ezdxf.readfile(path)
+    (item,) = cad.query("ELLIPSE" if ellipse else "ARC")
+    lo, hi = sorted((start, end))
+    if ellipse:
+        assert (item.dxf.start_param, item.dxf.end_param) == (lo, hi)
+    else:
+        assert (item.dxf.start_angle, item.dxf.end_angle) == pytest.approx(
+            (math.degrees(lo), math.degrees(hi)), rel=0, abs=1e-13
+        )
+    audit = cad.audit()
+    assert not audit.errors and not audit.fixes

@@ -5,13 +5,14 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import PureWindowsPath
 from typing import Any, Literal
 
 from ._ir_geometry import UnsupportedGeometry, geometry_fields
 from .document import Diagnostic, Document
-from .drawing import Drawing, Placement, Source, Style, Text
+from .drawing import Callout, Drawing, Placement, Source, Style, Text
 
 IR_VERSION = "0.3.0"
 _COLORS: dict[str, int | str] = {
@@ -49,9 +50,13 @@ class IRResult:
 
     def to_dxf(self, *, native_annotations: bool = False) -> DXFResult:
         """Write exactly this IR document using the optional CAD 2D IR writer."""
-        if self.document.get("layouts") or (
-            native_annotations
-            and self.document.get("source", {}).get("metadata", {}).get("callouts")
+        meta = self.document.get("source", {}).get("metadata", {})
+        if (
+            self.document.get("layouts")
+            or meta.get("space") == "paper"
+            or self.document.get("header", {}).get("units") == "custom"
+            or (native_annotations and meta.get("callouts"))
+            or any(_close_parameters(self.document))
         ):
             from ._layout_dxf import write_layouts
 
@@ -69,6 +74,26 @@ class DXFResult:
     diagnostics: tuple[Diagnostic, ...]
     statistics: Statistics
     warnings: tuple[str, ...]
+
+
+def _close_parameters(
+    data: dict[str, Any],
+) -> Iterator[tuple[str | None, int, dict[str, Any]]]:
+    """Locate conics at risk of endpoint collapse under 12-digit DXF rounding."""
+    sections: list[tuple[str | None, list[dict[str, Any]]]] = [(None, data["entities"])]
+    sections.extend(
+        (name, block["entities"]) for name, block in data["tables"]["blocks"].items()
+    )
+    for name, rows in sections:
+        for index, row in enumerate(rows):
+            if row["kind"] == "ARC":
+                gap = abs(row["end_angle"] - row["start_angle"]) / 360
+            elif row["kind"] == "ELLIPSE":
+                gap = abs(row["end_param"] - row["start_param"]) / math.tau
+            else:
+                continue
+            if 0 < min(gap, 1 - gap) < 1e-11:
+                yield name, index, row
 
 
 def _full_ellipse_turns(text: str) -> str:
@@ -175,6 +200,7 @@ class _Exporter:
             "blocks": {},
         }
         self.layer_names: dict[str, str] = {}
+        self.layer_overrides: dict[Source, str] = {}
         self.models = {m.id: m for m in drawing.definitions}
         self.buckets: dict[int | None, list[tuple[int, dict[str, Any]]]] = defaultdict(
             list
@@ -198,6 +224,7 @@ class _Exporter:
         if raw not in self.layer_names:
             candidate = _name(raw, "0")
             taken = {s.casefold() for s in self.layer_names.values()}
+            taken.update(s.casefold() for s in self.tables["layers"])
             base = candidate
             i = 1
             while candidate.casefold() in taken:
@@ -229,11 +256,18 @@ class _Exporter:
             result["linetype"] = name
         return result
 
+    def source_layer(self, source: Source) -> str:
+        name = self.layer_overrides.get(source) or self.layer_name(source.layer)
+        self.tables["layers"].setdefault(name, {})
+        return name
+
+    def callout(self, group: Callout) -> dict[str, Any]:
+        return {**asdict(group), "layer": self.source_layer(group.source)}
+
     def add(
         self, fields: dict[str, Any], source: Source, kind: str, style: Style
     ) -> None:
-        name = self.layer_name(source.layer)
-        self.tables["layers"].setdefault(name, {})
+        name = self.source_layer(source)
         fields.update(self.style(style))
         fields.update(
             layer=name,
@@ -278,6 +312,8 @@ class _Exporter:
                         "mirrored": text.mirrored,
                     }
                 }
+                if text.attribute is not None:
+                    fields["metadata"]["kosdic"]["attribute"] = asdict(text.attribute)
             if notes:
                 fields["approximation"] = {
                     "method": "other",
@@ -381,7 +417,7 @@ class _Exporter:
                 views=[_view_meta(v) for v in drawing.views],
             )
         if drawing.callouts:
-            source["metadata"]["callouts"] = [asdict(c) for c in drawing.callouts]
+            source["metadata"]["callouts"] = [self.callout(c) for c in drawing.callouts]
         if info.version:
             source["version"] = info.version
         if info.name:

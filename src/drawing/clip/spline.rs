@@ -123,7 +123,10 @@ pub(super) fn cuts(
             let inv = frame
                 .inverse()
                 .ok_or(Problem::Invalid("Singular boundary"))?;
-            let v: Vec<_> = ctrl.iter().map(|p| inv.point(*p)).collect();
+            let v: Vec<_> = ctrl
+                .iter()
+                .map(|p| inv.vector(sub(*p, frame.origin())))
+                .collect();
             let (p, q) = (binom(n), binom(2 * n));
             let mut c = vec![-1.; 2 * n + 1];
             for i in 0..=n {
@@ -135,7 +138,27 @@ pub(super) fn cuts(
         }
     };
     let mut roots = Vec::new();
+    let error = 16. * f64::EPSILON * coeff.iter().copied().map(f64::abs).fold(0., f64::max);
+    // A double root can split into two crossings under roundoff, even
+    // when the contact is not at a subdivision endpoint. Bound |f''| by
+    // its Bernstein coefficients. Between two roots distance h apart,
+    // |f| <= max|f''| h^2 / 8. Merge only roundoff-sized excursions.
+    let degree = (coeff.len() - 1) as f64;
+    let curvature = coeff
+        .windows(3)
+        .map(|p| (p[0] - 2. * p[1] + p[2]).abs())
+        .fold(0., f64::max)
+        * degree
+        * (degree - 1.);
     isolate(coeff, 0., 1., budget, &mut roots)?;
+    roots.sort_unstable_by(f64::total_cmp);
+    roots.dedup_by(|right, left| {
+        let merge = curvature * (*right - *left).powi(2) <= 8. * error;
+        if merge {
+            *left = (*left + *right) / 2.;
+        }
+        merge
+    });
     for t in roots {
         if edge.touches(point(ctrl, t)) {
             ts.push(t);

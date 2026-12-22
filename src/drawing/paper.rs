@@ -45,14 +45,18 @@ pub(super) fn placement(
     let target = doc.axis(target)?;
     let (input, window) = doc.planar_box(camera.id(1)?)?;
     let (size, image) = doc.planar_box(image_box)?;
-    // KOSCAD symbol files reuse one box for both sides of the camera.
-    // The view's zero direction is a sentinel, not a second translation.
-    let shared = shared_origin(doc, origin) == Some(true)
-        && same_frame(image, target)
-        && same_frame(image, window)
-        && sheet.frame.is_some_and(|s| same_frame(s, target));
-    let origin = if shared { image } else { doc.axis(origin)? };
-    let frame = image.then(origin.inverse()?).then(target).then(to_paper);
+    // KOSCAD can put the same sheet placement on both the image box
+    // and the view target, with a zero-direction origin as a sentinel.
+    // Only the symbol-library case also shares the model and sheet box.
+    let placed = shared_origin(doc, origin) == Some(true) && same_frame(image, target);
+    let shared =
+        placed && same_frame(image, window) && sheet.frame.is_some_and(|s| same_frame(s, target));
+    let frame = if placed {
+        image
+    } else {
+        image.then(doc.axis(origin)?.inverse()?).then(target)
+    }
+    .then(to_paper);
     let corners = [[0., 0.], [size[0], 0.], size, [0., size[1]]].map(|p| frame.point(p));
     let usable = size.into_iter().all(|s| s > 0.) && corners.into_iter().all(finite);
     let matrix = if usable && input.into_iter().all(|s| s > 0.) {

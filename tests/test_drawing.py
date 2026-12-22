@@ -296,3 +296,63 @@ def test_unknown_units_are_visible_to_the_caller():
         "assumed-radians",
     }
     assert doc.to_ir(validate=False).document["header"]["units"] == "unknown"
+
+
+@pytest.mark.parametrize(("visible", "fixed"), [("T", "F"), ("F", "F"), ("F", "T")])
+@pytest.mark.parametrize("complex_literal", [False, True])
+def test_attribute_visibility_and_constant_flags_are_independent(
+    visible, fixed, complex_literal
+):
+    name = f"CODE;Room;number;{visible};{fixed}"
+    body = TEXT.replace("key;value", name).replace(
+        "Edges;T", "Edges;T;Attribute_text_string"
+    )
+    if complex_literal:
+        body = body.replace(
+            f"TEXT_LITERAL_WITH_EXTENT('{name}',",
+            f"(REPRESENTATION_ITEM('{name}')TEXT_LITERAL(",
+        ).replace(
+            ".RIGHT.,#104,#105);", ".RIGHT.,#104)TEXT_LITERAL_WITH_EXTENT(#105));"
+        )
+    doc = kos.loads(scene(body))
+    shown = visible == "T"
+    for extract in (doc.to_drawing, doc.to_paper):
+        dr = extract()
+        assert dr.hidden_count == int(not shown)
+        assert len(dr.entities) == int(shown)
+        (item,) = extract(include_hidden=True).entities
+        assert item.visible == shown
+        assert item.geometry.name == name
+        assert item.geometry.attribute == kos.TextAttribute(
+            "CODE", "Room;number", shown, fixed == "T"
+        )
+    assert ("실외±" in doc.to_svg()) == shown
+    for space in ("model", "layout", "paper"):
+        ir = doc.to_ir(space=space, preserve_blocks=False, validate=False)
+        assert len(ir.document["entities"]) == int(shown)
+        if shown:
+            meta = ir.document["entities"][0]["metadata"]["kosdic"]
+            assert meta["name"] == name
+            assert meta["attribute"] == {
+                "tag": "CODE",
+                "prompt": "Room;number",
+                "visible": True,
+                "constant": False,
+            }
+
+
+@pytest.mark.parametrize(
+    "marker, name",
+    [
+        ("Edges;T", "id;prompt;F;F"),
+        ("Edges;T;Attribute_text_string", "id;prompt;F"),
+        ("Edges;T;Attribute_text_string", "id;prompt;F;?"),
+        ("Edges;T;Attribute_text_string", "id;prompt;?;T"),
+    ],
+)
+def test_unmarked_or_malformed_text_flags_do_not_hide_a_literal(marker, name):
+    body = TEXT.replace("key;value", name).replace("Edges;T", marker)
+    doc = kos.loads(scene(body))
+    (item,) = doc.to_drawing().entities
+    assert item.visible and item.geometry.attribute is None
+    assert item.geometry.name == name

@@ -106,10 +106,31 @@ Choose the coordinate space that matches how you will use the drawing.
 
 `to_paper()` is shorthand for `to_drawing(space="paper")`. Extract several
 sheets at once or select a single sheet for SVG or flattened DXF. Use
-`view_id` to limit the selection to that view's placements and omit
-sheet-only entities. `source.view_index` distinguishes repeated placements
+`view_id` to keep only sheets containing that view and omit sheet-only
+entities. `source.view_index` distinguishes repeated placements
 of the same view. `doc.to_svg()` returns a standalone string with live
 text and viewport masks. SVG needs a positive sheet size and no DXF extra.
+
+In SVG previews, explicit symbol strokes follow the insertion scale.
+Nonuniform scales use the geometric mean of the two scale factors.
+Layer widths and dash lengths stay independent of symbol scale. Simple
+dashes restart at polyline corners. Zero-weight solid curves use a
+one-pixel hairline. In browsers, solid strokes thinner than 1/8 CSS pixel
+also use a screen-only hairline. Printing keeps the explicit stroke width.
+Sheets smaller than one CSS pixel on either axis fit the browser window
+on screen while keeping their physical print dimensions. For nearly
+one-dimensional hairline symbols, SVG can rescale the viewBox and drawing
+together to keep the line visible. SVG draws arcs with sweeps up to
+`1e-7` radians as chords to avoid spurious loops at nearly coincident
+endpoints. The drawing and DXF retain the arc parameters.
+
+For KOSDIC attribute text, `Text.attribute` holds the tag, prompt,
+visibility and constant flags. Use `include_hidden=True` to inspect
+values marked as hidden. `Text.name` and `Text.extent` retain the source
+name and size. SVG uses the font's cap height for horizontal ASCII labels
+in compatible viewers. A single-character attribute uses its character
+box. When the width of a shorter ASCII value exceeds its character boxes
+and spacing, SVG estimates its width from the tag's average advance.
 
 ### Dimensions and leaders
 
@@ -127,9 +148,11 @@ identified dimensions become `DIMENSION` entities with the original graphics
 in anonymous blocks. Supported leader paths become `LEADER` entities.
 Their original terminators and text remain separate to preserve placement.
 Declared measurements are also recorded in `EZKOSDIC` XDATA. Incomplete
-annotations retain the available graphics. CAD applications may regenerate
-dimension graphics on editing. This option does not reconstruct parametric
-constraints or live object associations.
+annotations retain the available graphics. When the source geometry allows,
+the exporter stores each dimension's text height, arrow size and extension
+line offsets. Only settings shared by all dimensions become drawing defaults.
+CAD applications may regenerate dimension graphics on editing. This option
+does not reconstruct parametric constraints or live object associations.
 
 ### Clipping and layout behavior
 
@@ -143,14 +166,29 @@ The default is one millionth of the image diagonal, bounded between
 drawing for the number of affected and discarded occurrences.
 
 A native layout keeps shared model geometry and converts physical sheet
-dimensions to millimetres. Window twist, zoom, masks and layer freezing
-belong to individual viewports. Disjoint regions with separate bounding
+dimensions to millimetres. DXF `$INSUNITS` preserves the model unit,
+including micrometres and kilometres. Window twist, zoom, masks and layer
+freezing belong to individual viewports. Flattening a block or callout
+may create separate layers for items that inherit different visibility
+from their parents. Disjoint regions with separate bounding
 boxes can share the model through multiple viewports. Nonuniform scales,
 disabled clipping, ambiguous masks and excess viewports fall back to placed
-paper geometry with a `paper-view` diagnostic. A missing physical size is
-reported without inventing a page format. A recognizable shared camera box
-with zero or invalid extents retains recoverable geometry without a
-rectangular cut.
+paper geometry with a `paper-view` diagnostic.
+
+The IR omits the plot size if the sheet dimensions or units are missing
+or invalid. DXF keeps the writer's default page settings and reports
+`default-dxf-paper`. When a KOSCAD view uses a zero direction and the
+image box and view target share a placement, that placement is applied
+once. A shared camera box with invalid extents retains recoverable
+geometry without a rectangular cut.
+
+For readers that merge paper and model space or ignore viewports, use
+`doc.write_dxf("print.dxf", space="paper")`. This keeps the drawing in
+model space, sets its limits in the original sheet units and records the
+physical print size in millimetres. You can add `native_annotations=True`
+to keep supported dimensions and leaders editable. LibreCAD 2.2.0.2
+uses drawing defaults for extension-line offsets when printing native
+dimensions. Keep the default graphics for the closest print match.
 
 Use SVG or native viewports when a clip edge crosses a label. A flattened
 sheet retains the complete label on partial intersection and reports
@@ -256,7 +294,9 @@ KOSDIC files and add `--compare-stp` to compare every expanded record.
 `--dxf both` validates both export modes against the IR JSON Schema,
 writes temporary DXF files, reopens them with `ezdxf`, checks the emitted
 records and audits the drawings. Add `--layouts` to validate flattened
-sheets, layout names, sizes, viewport matrices, masks and frozen layers.
+sheets, layout names, drawing units, sizes, viewport matrices, masks and
+frozen layers. It also checks SVG dimensions, text and clip references
+for each sheet of positive size.
 Use `--jobs 4` to run large directories in parallel. The report can
 include local filenames on failure. Keep reports containing private
 information local.

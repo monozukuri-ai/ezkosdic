@@ -204,7 +204,8 @@ class Document:
         """Resolve model geometry, or place all images and notes in sheet coordinates.
 
         Camera clipping applies in paper space. A view id selects all its
-        placements and excludes sheet-only items. Angles remain in radians.
+        placements and excludes unrelated sheets and sheet-only items.
+        Angles remain in radians.
         """
         from .drawing import Drawing
 

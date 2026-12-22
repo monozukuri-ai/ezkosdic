@@ -126,7 +126,7 @@ impl Edge {
                 sweep,
                 ..
             } => {
-                let phi = angle(frame.inverse()?.point(p));
+                let phi = angle(frame.inverse()?.vector(sub(p, frame.origin())));
                 let t = ((phi - start) * sweep.signum()).rem_euclid(TAU);
                 if t > TAU - EPS {
                     return Some(0.);
@@ -220,18 +220,30 @@ impl Edge {
             | (Self::Conic { frame, .. }, Self::Line(a, b)) => {
                 let Some(inv) = frame.inverse() else { return };
                 let line = Self::Line(a, b);
-                let c = inv.point(a);
+                let c = inv.vector(sub(a, frame.origin()));
                 let v = inv.vector(sub(b, a));
                 let q = dot(v, v);
                 if q == 0. {
                     return;
                 }
                 let center = -dot(c, v) / q;
-                let d = (1. - det(c, v).powi(2) / q) / q;
-                if d < 0. {
+                // In unit-circle coordinates the determinant gives the
+                // signed distance times |v|. Treat a roundoff-sized gap
+                // as a single cut at tangency.
+                let distance = det(c, v).abs();
+                let speed = q.sqrt();
+                let error =
+                    16. * f64::EPSILON * (speed + (c[0] * v[1]).abs() + (c[1] * v[0]).abs());
+                let gap = speed - distance;
+                if gap < -error {
                     return;
                 }
-                for t in [center - d.sqrt(), center + d.sqrt()] {
+                let half = if gap <= error {
+                    0.
+                } else {
+                    (gap * (speed + distance)).sqrt() / q
+                };
+                for t in [center - half, center + half] {
                     if in_range(t) {
                         let p = line.point(t);
                         if other.param(p).is_some() {
@@ -245,7 +257,7 @@ impl Edge {
             (Self::Conic { frame: f, .. }, Self::Conic { frame: g, .. }) => {
                 let Some(inv) = g.inverse() else { return };
                 let tr = f.then(inv);
-                let c = tr.origin();
+                let c = inv.vector(sub(f.origin(), g.origin()));
                 // tan(t/2) maps each half turn to [-1,1]. This avoids
                 // ill-conditioned roots at infinity at t=pi.
                 for direction in [1., -1.] {
@@ -335,14 +347,18 @@ fn roots(coeff: &[f64]) -> Vec<f64> {
     dividers.extend(roots(&derivative));
     dividers.push(1.);
     let value = |t: f64| coeff.iter().rev().fold(0., |v, c| v * t + c);
+    let zero = 32. * f64::EPSILON * scale;
     let mut result = Vec::new();
     for pair in dividers.windows(2) {
         let (mut a, mut b) = (pair[0], pair[1]);
         let v = value(a);
-        if v.abs() < scale * 1e-13 {
+        // A stationary point on the boundary is a multiple root.
+        // Searching on either side of its rounded residual creates
+        // two extra intersections and a spurious short arc.
+        let w = value(b);
+        if v.abs() <= zero {
             result.push(a);
-        }
-        if v * value(b) < 0. {
+        } else if w.abs() > zero && v * w < 0. {
             for _ in 0..55 {
                 let m = (a + b) / 2.;
                 if value(m) * v > 0. {
@@ -354,7 +370,7 @@ fn roots(coeff: &[f64]) -> Vec<f64> {
             result.push((a + b) / 2.);
         }
     }
-    if value(1.).abs() < scale * 1e-13 {
+    if value(1.).abs() <= zero {
         result.push(1.)
     }
     result

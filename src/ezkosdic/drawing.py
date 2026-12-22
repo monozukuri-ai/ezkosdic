@@ -254,6 +254,16 @@ class Bezier:
 
 
 @dataclass(frozen=True)
+class TextAttribute:
+    """Tag, prompt and display flags of an Attribute_text_string."""
+
+    tag: str
+    prompt: str
+    visible: bool
+    constant: bool
+
+
+@dataclass(frozen=True)
 class Text:
     kind: ClassVar[str] = "text"
     text: str
@@ -272,6 +282,7 @@ class Text:
     mirrored: bool
     mirror_direction: XY | None
     transform: Affine
+    attribute: TextAttribute | None = None
 
 
 Curve: TypeAlias = Line | Polyline | Circle | Arc | Ellipse | Bezier
@@ -328,6 +339,8 @@ def _geometry(row: dict[str, Any]) -> Geometry:
         row["points"] = tuple(row["points"])
     elif kind == "bezier":
         row["control_points"] = tuple(row["control_points"])
+    elif kind == "text" and row.get("attribute") is not None:
+        row["attribute"] = TextAttribute(**row["attribute"])
     elif kind == "fill":
         for line in row["pattern_lines"]:
             line["dashes"] = tuple(line["dashes"])

@@ -384,3 +384,135 @@ def test_ray_through_tangent_arc_endpoint_counts_the_adjacent_segment(reverse):
     assert [e.geometry for e in doc.to_paper().entities] == [
         kos.Line((1.0, 3.0), (5.0, 3.0))
     ]
+
+
+@pytest.mark.parametrize("offset", [0.0, 1e-11, 1e-6, -1e-8, -1e-4])
+@pytest.mark.parametrize("radius_x", [5.0, 8.0])
+def test_tangent_to_conic_never_keeps_an_entire_line(offset, radius_x):
+    y = 12.0 + offset
+    line = CROSS.replace("(-2.,5.)", f"(0.,{y})").replace("(12.,5.)", f"(100.,{y})")
+    disk = DISK.replace("(5.,5.)", "(50.,7.)").replace("4.);", "5.);")
+    if radius_x != 5.0:
+        disk = disk.replace("CIRCLE('',#52,5.)", "ELLIPSE('',#52,8.,5.)")
+    dr = mask(line, disk).to_paper()
+    assert dr.clipped_count == 1
+    if offset >= 0:
+        assert dr.outside_count == 1 and not dr.entities
+    else:
+        (part,) = dr.entities
+        dx = radius_x * math.sqrt(1 - ((y - 7) / 5) ** 2)
+        assert part.geometry.start == pytest.approx((50 - dx, y), rel=0, abs=1e-9)
+        assert part.geometry.end == pytest.approx((50 + dx, y), rel=0, abs=1e-9)
+
+
+@pytest.mark.parametrize("width, radius", [(7, 5), (12, 11), (25, 13)])
+@pytest.mark.parametrize("offset", [0.0, 1e-11, 1e-5, -1e-6])
+def test_circle_externally_tangent_to_a_window(width, radius, offset):
+    entity = f"""
+    #100=CIRCLE('',#104,{radius}.);
+    #101=STYLED_ITEM('Edges',(#35),#100);
+    #102=CARTESIAN_POINT('',({width + radius + offset},40.));
+    #104=AXIS2_PLACEMENT_2D('',#102,#2);
+    """
+    data = scene(entity).replace(b"120.,80.", f"{width}.,80.".encode())
+    dr = kos.loads(data).to_paper()
+    if offset >= 0:
+        assert not dr.entities and dr.outside_count == 1
+    else:
+        (part,) = dr.entities
+        assert isinstance(part.geometry, kos.Arc)
+        assert part.geometry.sweep == pytest.approx(2 * math.acos(1 + offset / radius))
+
+
+@pytest.mark.parametrize(("cx", "visible"), [(3.4, True), (3.8, False), (4.0, False)])
+def test_text_box_encloses_intersection_of_round_mask_and_window(cx, visible):
+    disk = DISK.replace("(5.,5.)", f"({cx},4.)").replace("#52,4.);", "#52,0.8);")
+    data = (
+        scene(TEXT + disk)
+        .replace(b"#4,.T.,#5)", b"#4,.T.,#50)")
+        .replace(b"120.,80.,#3", b"3.,8.,#3")
+    )
+    doc = kos.loads(data)
+    dr = doc.to_paper()
+    assert dr.clipped_count == 1 and dr.outside_count == int(not visible)
+    assert bool(dr.entities) == visible
+    assert ("partial-text-clip" in {d.code for d in dr.diagnostics}) == visible
+    assert (
+        bool(doc.to_ir(space="paper", validate=False).document["entities"]) == visible
+    )
+
+
+def test_coincident_masks_inside_text_still_expose_the_label():
+    shape = """
+    #50=POLYLINE('',(#1,#51,#52,#53,#1));
+    #51=CARTESIAN_POINT('',(2.,0.));
+    #52=CARTESIAN_POINT('',(2.,2.));
+    #53=CARTESIAN_POINT('',(0.,2.));
+    """
+    label = TEXT.replace("(3.,4.)", "(1.,1.)").replace("8.,2.", "8.,4.")
+    data = (
+        scene(label + shape)
+        .replace(b"#4,.T.,#5)", b"#4,.T.,#50)")
+        .replace(b"120.,80.,#3", b"2.,2.,#3")
+    )
+    dr = kos.loads(data).to_paper()
+    assert len(dr.entities) == 1 and dr.outside_count == 0
+    assert [d.code for d in dr.diagnostics] == ["partial-text-clip"]
+
+
+@pytest.mark.parametrize("dy", [0.0, 1e-8, -1e-8])
+def test_tangent_quadratic_leaves_no_spurious_bezier_piece(dy):
+    curve = f"""
+    #100=BEZIER_CURVE('',2,(#102,#104,#103),.UNSPECIFIED.,.F.,.F.);
+    #101=STYLED_ITEM('Edges',(#35),#100);
+    #102=CARTESIAN_POINT('',(0.,{11 + dy}));
+    #103=CARTESIAN_POINT('',(100.,{11 + dy}));
+    #104=CARTESIAN_POINT('',(50.,{9 + dy}));
+    """
+    disk = DISK.replace("(5.,5.)", "(50.,8.)").replace("4.);", "2.);")
+    dr = mask(curve, disk).to_paper()
+    assert len(dr.entities) == int(dy < 0)
+    if dy < 0:
+        bez = dr.entities[0].geometry
+        for p in (bez.control_points[0], bez.control_points[-1]):
+            assert math.dist(p, (50.0, 8.0)) == pytest.approx(2.0, abs=1e-12)
+        assert math.dist(bez.control_points[0], bez.control_points[-1]) > 0.0003
+
+
+@pytest.mark.parametrize("gap", [0.0, 1e-8, -1e-8])
+def test_external_conic_tangency_leaves_no_spurious_arcs(gap):
+    circle = f"""
+    #100=CIRCLE('',#104,1.);
+    #101=STYLED_ITEM('Edges',(#35),#100);
+    #102=CARTESIAN_POINT('',({34 + gap},40.));
+    #104=AXIS2_PLACEMENT_2D('',#102,#2);
+    """
+    disk = DISK.replace("(5.,5.)", "(30.,40.)").replace("4.);", "3.);")
+    dr = mask(circle, disk).to_paper()
+    assert len(dr.entities) == int(gap < 0)
+    if gap < 0:
+        d = 4 + gap
+        expected = 2 * math.acos((d * d + 1 - 9) / (2 * d))
+        assert dr.entities[0].geometry.sweep == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("t", [0.02, 1 / 3, 0.74])
+@pytest.mark.parametrize("gap", [0.0, 1e-10, -1e-10])
+def test_off_center_quadratic_contact_and_tiny_real_intersections(t, gap):
+    # y(u) = 41 + (u-t)^2 + gap touches a unit disk at parameter t.
+    data = f"""
+    #100=BEZIER_CURVE('',2,(#102,#104,#103),.UNSPECIFIED.,.F.,.F.);
+    #101=STYLED_ITEM('Edges',(#35),#100);
+    #102=CARTESIAN_POINT('',({60 - 100 * t},{41 + gap + t * t}));
+    #103=CARTESIAN_POINT('',({160 - 100 * t},{41 + gap + (1 - t) ** 2}));
+    #104=CARTESIAN_POINT('',({110 - 100 * t},{41 + gap + t * t - t}));
+    """
+    disk = DISK.replace("(5.,5.)", "(60.,40.)").replace("4.);", "1.);")
+    dr = mask(data, disk).to_paper()
+    assert len(dr.entities) == int(gap < 0)
+    if gap < 0:
+        ctrl = dr.entities[0].geometry.control_points
+        assert ctrl[0][0] < 60 < ctrl[-1][0]
+        assert math.dist(ctrl[0], ctrl[-1]) == pytest.approx(
+            2 * math.sqrt(-2 * gap), rel=0.01
+        )

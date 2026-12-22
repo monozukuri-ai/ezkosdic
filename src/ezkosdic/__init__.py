@@ -41,6 +41,7 @@ from .drawing import (
     Source,
     Style,
     Text,
+    TextAttribute,
     View,
 )
 from .export import DXFResult, IRResult, Statistics, export_dxf, export_ir
@@ -83,6 +84,7 @@ __all__ = [
     "Statistics",
     "Style",
     "Text",
+    "TextAttribute",
     "View",
     "__version__",
     "export_dxf",

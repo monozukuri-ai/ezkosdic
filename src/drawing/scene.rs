@@ -223,6 +223,12 @@ impl Builder<'_> {
             .instances_of("DRAWING_SHEET_REVISION_USAGE")
             .filter_map(|(_, r)| Some((r.id(0)?, r.string(2)?)))
             .collect();
+        let mapped_view = |item| {
+            doc.record(item, "MAPPED_ITEM")
+                .and_then(mapped)
+                .and_then(|(source, _)| doc.record(source, "CAMERA_USAGE"))
+                .and_then(|cam| cam.id(1))
+        };
         let mut has_sheet = false;
         for (id, sheet) in doc.instances_of("DRAWING_SHEET_REVISION") {
             has_sheet = true;
@@ -230,6 +236,15 @@ impl Builder<'_> {
                 .options
                 .sheet_id
                 .is_some_and(|requested| requested != id)
+            {
+                continue;
+            }
+            // A view may be placed on more than one sheet. Keep all of
+            // its sheets, but do not emit unrelated empty layout tabs.
+            if self.options.sheet_id.is_none()
+                && self.options.view_id.is_some_and(|selected| {
+                    !sheet.ids(1).any(|item| mapped_view(item) == Some(selected))
+                })
             {
                 continue;
             }
@@ -275,12 +290,7 @@ impl Builder<'_> {
             });
             context.visible = !self.layers.hidden.contains(&id);
             for item in sheet.ids(1) {
-                let view = doc
-                    .record(item, "MAPPED_ITEM")
-                    .and_then(mapped)
-                    .and_then(|(source, _)| doc.record(source, "CAMERA_USAGE"))
-                    .and_then(|cam| cam.id(1));
-                if let Some(view) = view {
+                if let Some(view) = mapped_view(item) {
                     if self
                         .options
                         .view_id
@@ -652,7 +662,13 @@ impl Builder<'_> {
             .or_else(|| name.split(';').next().filter(|s| !s.is_empty()))
             .unwrap_or("0");
         let layer = self.layers.find(item_id, target_id, layer_name);
+        let attribute = if is_text {
+            text::attribute(name, target)
+        } else {
+            None
+        };
         let visible = context.visible
+            && attribute.as_ref().is_none_or(|a| a.visible)
             && !self.layers.hidden.contains(&item_id)
             && !self.layers.hidden.contains(&target_id)
             && layer.is_none_or(|l| {
@@ -746,7 +762,9 @@ impl Builder<'_> {
         }
         let geometry = if is_text {
             self.budget.emit()?;
-            Geometry::Text(Box::new(text::resolve(doc, target_id, transform, &style)?))
+            Geometry::Text(Box::new(text::resolve(
+                doc, target_id, transform, &style, attribute,
+            )?))
         } else if let Some((map_id, location)) = mapping {
             let (origin, definition_id) = doc
                 .record(map_id, "REPRESENTATION_MAP")

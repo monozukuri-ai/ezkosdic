@@ -6,6 +6,7 @@ import math
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import asdict, replace
+from itertools import chain
 from typing import Any
 
 from ._ir_geometry import _boundary, geometry_fields
@@ -57,7 +58,7 @@ def _sheet(
         issues.append(
             Diagnostic(
                 "missing-paper-size",
-                "No positive paper size. Physical plot settings omitted",
+                "Missing or non-positive paper size. IR plot size omitted",
                 sheet.id,
             )
         )
@@ -280,6 +281,56 @@ def _separate_models(
     return layers
 
 
+def _inherit_freezes(writer: _Exporter) -> dict[str, frozenset[int]]:
+    """Preserve per-view visibility when a parent no longer owns a DXF layer."""
+    drawing = writer.drawing
+    frozen = {l.name: frozenset(l.frozen_in) for l in drawing.layers if l.frozen_in}
+    if not frozen or (writer.blocks and not drawing.callouts):
+        return {}
+    empty: frozenset[int] = frozenset()
+    groups = {
+        c.source.order: frozen.get(c.source.layer, empty) for c in drawing.callouts
+    }
+    parents: list[frozenset[int]] = []
+    if not writer.blocks:
+        # The placement stream is parent-first, including nested symbols.
+        for placement in drawing.placements:
+            s = placement.source
+            views = frozen.get(s.layer, empty)
+            if s.parent_placement is not None:
+                views = views | parents[s.parent_placement]
+            parents.append(views)
+
+    variants: dict[tuple[str, frozenset[int]], str] = {}
+    tables = writer.tables
+    for s in chain(
+        (group.source for group in drawing.callouts),
+        (item.source for item in drawing.entities),
+    ):
+        inherited = (
+            groups.get(s.callout_order, empty) if s.callout_order is not None else empty
+        )
+        if not writer.blocks and s.parent_placement is not None:
+            inherited = inherited | parents[s.parent_placement]
+        direct = frozen.get(s.layer, empty)
+        if inherited <= direct:
+            continue
+        layer = writer.layer_name(s.layer)
+        key = (layer, direct | inherited)
+        if key not in variants:
+            # Keep unconditionally visible siblings on the original layer.
+            name = _unique_layer(tables, f"KOSDIC_{len(variants) + 1}_{layer}"[:200])
+            tables["layers"][name] = {
+                **tables["layers"].get(layer, {}),
+                "metadata": {
+                    "kosdic": {"source_layer": s.layer, "frozen_in": sorted(key[1])}
+                },
+            }
+            variants[key] = name
+        writer.layer_overrides[s] = variants[key]
+    return {name: views for (_, views), name in variants.items()}
+
+
 def build_layouts(
     doc: Document,
     drawing: Drawing,
@@ -338,7 +389,9 @@ def build_layouts(
         callouts=tuple(c for c in drawing.callouts if c.source.view_index in selected),
     )
     writer = _Exporter(root, blocks)
+    inherited = _inherit_freezes(writer)
     result = writer.run(layout=True)
+    writer.layer_overrides.clear()
     ir = result.document
     ir["source"]["metadata"]["space"] = "layout"
     ir["layouts"] = list(pages.values())
@@ -369,7 +422,7 @@ def build_layouts(
             if callout.source.view_index is None or callout.source.view_index in flat:
                 page = pages[callout.source.sheet_id]  # type: ignore[index]
                 page["metadata"]["kosdic"].setdefault("callouts", []).append(
-                    asdict(callout)
+                    writer.callout(callout)
                 )
         if flat:
             visible_ids = {e.entity_id for e in items}
@@ -396,6 +449,9 @@ def build_layouts(
             viewport["frozen_layers"] = [
                 writer.layer_name(l.name) for l in drawing.layers if v.id in l.frozen_in
             ]
+            viewport["frozen_layers"].extend(
+                name for name, views in inherited.items() if v.id in views
+            )
             viewport["frozen_layers"].extend(
                 name for mid, name in model_layers.items() if mid != v.model_id
             )

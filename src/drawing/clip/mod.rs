@@ -101,15 +101,30 @@ pub(super) fn has_area(path: &[Segment]) -> bool {
     })
 }
 
-fn inside(edges: &[Edge], p: Point) -> bool {
+#[derive(PartialEq)]
+enum Location {
+    Outside,
+    Boundary,
+    Inside,
+}
+
+fn locate(edges: &[Edge], p: Point) -> Location {
     let mut odd = false;
     for e in edges {
         if e.touches(p) {
-            return true;
+            return Location::Boundary;
         }
         odd ^= e.crosses(p);
     }
-    odd
+    if odd {
+        Location::Inside
+    } else {
+        Location::Outside
+    }
+}
+
+fn inside(edges: &[Edge], p: Point) -> bool {
+    locate(edges, p) != Location::Outside
 }
 
 fn warn(drawing: &mut Drawing, code: &'static str, id: Option<u64>, msg: &str) -> ShapeResult<()> {
@@ -163,7 +178,25 @@ impl Mask {
         let mut spans: Vec<(f64, f64)> = vec![];
         for pair in ts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            if self.contains(at((a + b) / 2.)) {
+            let mid = (a + b) / 2.;
+            let p = at(mid);
+            let mut keep = true;
+            for ring in &self.rings {
+                keep = match locate(ring, p) {
+                    Location::Inside => true,
+                    Location::Outside => false,
+                    // One point within the boundary tolerance may be a
+                    // near miss. Confirm a shared edge on both sides.
+                    Location::Boundary => {
+                        budget.charge(ring.len().saturating_mul(2))?;
+                        inside(ring, at((a + mid) / 2.)) && inside(ring, at((b + mid) / 2.))
+                    }
+                };
+                if !keep {
+                    break;
+                }
+            }
+            if keep {
                 if let Some(last) = spans.last_mut().filter(|last| last.1 == a) {
                     last.1 = b;
                 } else {
@@ -261,6 +294,43 @@ impl Mask {
         })
     }
 
+    // A label can cover the whole aperture without crossing its boundary.
+    // Called only when the perimeter of the text box is completely hidden.
+    fn aperture_inside(&self, label: &[Edge], budget: &mut Budget) -> ShapeResult<bool> {
+        let [window, shape] = self.rings.as_slice() else {
+            budget.charge(self.count().saturating_mul(label.len()))?;
+            return Ok(self.edges().any(|e| inside(label, e.point(0.))));
+        };
+        budget.charge(window.len().saturating_mul(shape.len() + label.len()))?;
+        if window.iter().any(|edge| {
+            let p = edge.point(0.);
+            inside(label, p) && locate(shape, p) == Location::Inside
+        }) {
+            return Ok(true);
+        }
+        if window.len() == 4 {
+            // Coincident outlines have no vertex strictly inside each other.
+            let center = lerp(window[0].point(0.), window[2].point(0.), 0.5);
+            if inside(label, center) && locate(shape, center) == Location::Inside {
+                return Ok(true);
+            }
+        }
+        // The intersection can be a circular cap with no original vertices.
+        let bounds = Mask {
+            rings: vec![window.clone()],
+            tolerance: self.tolerance,
+        };
+        for &edge in shape {
+            if bounds.trim(edge, budget)?.iter().any(|(a, b)| {
+                let p = edge.point((a + b) / 2.);
+                inside(label, p) && locate(window, p) == Location::Inside
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn text(&self, text: &Text, budget: &mut Budget) -> ShapeResult<Cut> {
         // Keep the original string for partially visible text. Exact glyph
         // clipping is supplied by SVG clip paths and native DXF viewports.
@@ -298,7 +368,8 @@ impl Mask {
         .map(|p| frame.point(p));
         let mut complete = true;
         let mut visible = false;
-        for e in polygon(&rect) {
+        let edges = polygon(&rect);
+        for &e in &edges {
             let spans = self.trim(e, budget)?;
             complete &= spans == [(0., 1.)];
             visible |= !spans.is_empty();
@@ -306,14 +377,7 @@ impl Mask {
         if complete {
             return Ok(Cut::Keep);
         }
-        if !visible {
-            let edges = polygon(&rect);
-            budget.charge(self.count().saturating_mul(self.count()))?;
-            visible = self
-                .edges()
-                .any(|edge| inside(&edges, edge.point(0.)) && self.contains(edge.point(0.)));
-        }
-        Ok(if visible {
+        Ok(if visible || self.aperture_inside(&edges, budget)? {
             Cut::Text
         } else {
             Cut::Pieces(vec![], None)

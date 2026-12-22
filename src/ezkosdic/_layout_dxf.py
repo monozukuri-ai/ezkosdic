@@ -6,7 +6,15 @@ import io
 import math
 from typing import Any
 
-from .export import DXFResult, IRResult, _cad2d_ir, _full_ellipse_turns
+from ._layouts import _MM
+from .document import Diagnostic
+from .export import (
+    DXFResult,
+    IRResult,
+    _cad2d_ir,
+    _close_parameters,
+    _full_ellipse_turns,
+)
 
 
 def _clip_entity(page: Any, shape: dict[str, Any], layer: str) -> Any:
@@ -58,6 +66,46 @@ def _viewport(doc: Any, page: Any, window: dict[str, Any], status: int) -> None:
         clip.append_reactor_handle(viewport.dxf.handle)
 
 
+def _default_page(sheet_id: int) -> Diagnostic:
+    return Diagnostic(
+        "default-dxf-paper",
+        "No source plot size. DXF retains the writer's default page settings",
+        sheet_id,
+    )
+
+
+def _flat_paper(doc: Any, sheet: dict[str, Any], diagnostics: list[Diagnostic]) -> None:
+    """Keep the drawing in model space and set the physical print size."""
+    size = sheet.get("size")
+    factor = _MM.get(sheet.get("unit") or "")
+    if not size or min(size) <= 0 or factor is None:
+        diagnostics.append(_default_page(sheet["id"]))
+        return
+
+    # Some readers use $PLIMMAX even when printing model space. The
+    # physical page is in mm, but model limits stay in the original units.
+    page = doc.layout()
+    page.page_setup(size=tuple(s * factor for s in size), units="mm", scale=(1.0, 1.0))
+    model = doc.modelspace()
+    model.reset_limits(limmax=tuple(size))
+    for key in (
+        "paper_size",
+        "paper_width",
+        "paper_height",
+        "plot_paper_units",
+        "left_margin",
+        "bottom_margin",
+        "right_margin",
+        "top_margin",
+    ):
+        setattr(model.dxf, key, getattr(page.dxf, key))
+    model.use_standard_scale(False)
+    model.dxf.scale_numerator = factor
+    model.dxf.scale_denominator = 1.0
+    model.set_plot_type(2)  # Plot drawing limits, including blank margins.
+    doc.header["$TILEMODE"] = 1
+
+
 def write_layouts(result: IRResult, *, native_annotations: bool) -> DXFResult:
     """Use the IR writer for primitives, then assign paper owners explicitly.
 
@@ -79,18 +127,48 @@ def write_layouts(result: IRResult, *, native_annotations: bool) -> DXFResult:
     out = ir.convert_ir_to_dxf_text(data, validate=True, entity_map=False)
     text = _full_ellipse_turns(out.dxf_text)
     doc = ezdxf.read(io.StringIO(text, newline=None))
+    # These KOSDIC units use the IR's custom scale. The generic writer
+    # defaults custom units to millimetres without scaling coordinates.
+    header = data["header"]
+    if header["units"] == "custom":
+        units = {
+            0.001: ezdxf.units.InsertUnits.Microns,
+            1e6: ezdxf.units.InsertUnits.Kilometers,
+        }
+        if header.get("unit_scale_to_mm") in units:
+            doc.units = units[header["unit_scale_to_mm"]]
     msp = doc.modelspace()
+    if not layouts and "$EXTMIN" in doc.header and "$EXTMAX" in doc.header:
+        # ezdxf writes these back from LAYOUT, absent in the IR writer's
+        # initial DXF. Preserve the supplied model bounds on round-trip.
+        msp.reset_extents(doc.header["$EXTMIN"], doc.header["$EXTMAX"])
     entities = list(msp)
     if len(entities) != len(data["entities"]):
         raise ValueError(
             "DXF writer changed the number of entities. Cannot assign sheets safely"
         )
+    # The generic writer can round both angles of a clipped arc to the
+    # same value. Restore the IR parameters before moving paper entities.
+    for block, index, row in _close_parameters(data):
+        entity = doc.blocks[block][index] if block is not None else entities[index]
+        if entity.dxftype() != row["kind"]:
+            raise ValueError("DXF entity order changed while restoring conic limits")
+        first, last = (
+            ("start_angle", "end_angle")
+            if row["kind"] == "ARC"
+            else ("start_param", "end_param")
+        )
+        entity.dxf.set(first, row[first if row["ccw"] else last])
+        entity.dxf.set(last, row[last if row["ccw"] else first])
     cursor = len(model)
     sections: list[tuple[Any, list[dict[str, Any]], list[Any]]] = [
         (msp, model, entities[:cursor])
     ]
-    groups = data["source"]["metadata"].get("callouts", [])
+    meta = data["source"]["metadata"]
+    groups = meta.get("callouts", [])
     diagnostics = list(result.diagnostics)
+    if not layouts and meta.get("space") == "paper" and meta.get("sheets"):
+        _flat_paper(doc, meta["sheets"][0], diagnostics)
     for i, layout in enumerate(layouts):
         name = layout["name"]
         if i == 0:
@@ -107,6 +185,9 @@ def write_layouts(result: IRResult, *, native_annotations: bool) -> DXFResult:
             )
         else:
             page.reset_viewports()
+            diagnostics.append(
+                _default_page(layout["metadata"]["kosdic"]["sheet"]["id"])
+            )
         for v in page.query("VIEWPORT"):
             if v.dxf.id == 1:
                 v.dxf.layer = "0"
@@ -126,13 +207,14 @@ def write_layouts(result: IRResult, *, native_annotations: bool) -> DXFResult:
                 convert(doc, [(page, layout["entities"], paper)], page_groups)
             )
     if native_annotations:
-        from ._annotation_dxf import convert
+        from ._annotation_dxf import convert, dimension_defaults
 
         for name, block in data["tables"]["blocks"].items():
             sections.append(
                 (doc.blocks[name], block["entities"], list(doc.blocks[name]))
             )
         diagnostics.extend(convert(doc, sections, groups))
+        dimension_defaults(doc)
     if layouts:
         doc.layouts.set_active_layout(next(p["name"] for p in layouts if p["active"]))
         doc.header["$TILEMODE"] = 0
