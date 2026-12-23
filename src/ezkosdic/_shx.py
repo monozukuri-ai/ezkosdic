@@ -64,6 +64,31 @@ class Glyph:
     advance: float
     ink_end: float
     samples: tuple[tuple[float, float], ...] = ()
+    columns: tuple[float, float, str, str] | None = None
+
+
+def _columns(ink: Any, path: str, height: int) -> tuple[float, float, str, str] | None:
+    """Partition whole pen strokes at the widest clear vertical gap."""
+    extents = []
+    for part in ink.sub_paths():
+        xs = [p.x / height for p in part.control_vertices()]
+        if xs:
+            extents.append((min(xs), max(xs)))
+    # Every move emitted below starts a new, absolute SVG subpath.
+    paths = path[1:].split("M")
+    if len(paths) != len(extents) or len(paths) < 2:
+        return None
+    ordered = sorted(zip(extents, paths))
+    right = ordered[0][0][1]
+    gap = 0.0
+    for i, ((a, b), _) in enumerate(ordered[1:], 1):
+        if a - right > gap:
+            gap, left_edge, right_edge, split = a - right, right, a, i
+        right = max(right, b)
+    if not gap:
+        return None
+    left = "".join("M" + d for _, d in ordered[:split])
+    return left_edge, right_edge, left, "".join("M" + d for _, d in ordered[split:])
 
 
 def _samples(path: Any, height: int) -> tuple[tuple[float, float], ...]:
@@ -154,7 +179,9 @@ def _glyph(
         elif isinstance(cmd, Curve4To):
             path.append(f"C{xy(cmd.ctrl1)} {xy(cmd.ctrl2)} {xy(cmd.end)}")
     points = _samples(ink, height) if sample else ()
-    return Glyph("".join(path), advance, ink_end / height, points)
+    data = "".join(path)
+    columns = _columns(ink, data, height) if points else None
+    return Glyph(data, advance, ink_end / height, points, columns)
 
 
 class StrokeFonts:

@@ -30,9 +30,9 @@ BOW = bytes([0, 12, 0, 100, 127, 2, 8, 120, 156, 0])
 HREF = "{http://www.w3.org/1999/xlink}href"
 
 
-def latin(path, mark=MARK):
-    glyphs = {0: HEADER, 32: SPACE, 65: mark, 66: BOW}
-    prefix = LATIN + struct.pack("<HHH", 0, 66, len(glyphs))
+def latin(path, mark=MARK, *, extra=None):
+    glyphs = {0: HEADER, 32: SPACE, 65: mark, 66: BOW, **(extra or {})}
+    prefix = LATIN + struct.pack("<HHH", 0, max(glyphs), len(glyphs))
     table = b"".join(struct.pack("<HH", i, len(g)) for i, g in glyphs.items())
     path.write_bytes(prefix + table + b"".join(glyphs.values()) + b"EOF")
     return path
@@ -456,3 +456,75 @@ def test_long_shx_run_uses_the_same_centre_across_interpreters(tmp_path, options
     glyphs = root.findall(".//{*}use")
     assert len(glyphs) == 11
     assert glyphs[5].get("transform") == "translate(-0.5 -0.5)"
+
+
+@pytest.mark.parametrize("value", ["(A)", "t"])
+def test_narrow_symbol_strokes_keep_their_cell_centres(tmp_path, value):
+    from test_preview_window import symbol
+
+    # A thin angle with a half-cap advance.
+    angle = bytes([0, 8, 10, 50, 8, 246, 50, 2, 8, 50, 156, 0])
+    font = latin(tmp_path / "small.shx", extra={ord(c): angle for c in "()t"})
+
+    def origins(style, **options):
+        doc = kos.loads(symbol(value, style=style))
+        root = ET.fromstring(doc.to_svg(shx_fonts=font, **options))
+        label = root.find(".//{*}g[@aria-label='" + value + "']")
+        return [
+            float(s.get("transform").split("(")[1].split()[0])
+            for s in label.findall("{*}use")
+        ]
+
+    ordinary = origins("Plain", preview_window=True)
+    special = origins("SYMBTEXT", preview_window=True)
+    assert len(special) == len(ordinary) == len(value)
+    for c, x, y in zip(value, special, ordinary):
+        assert x - y == pytest.approx(0 if c == "A" else (0.6666 - 0.5 * 0.92) / 2)
+    assert origins("SYMBTEXT") == origins("Plain")
+
+
+def test_bigfont_subpaths_must_have_disjoint_ink_including_the_curve_interior(tmp_path):
+    from ezkosdic._shx import StrokeFonts
+
+    def get(mark, sample=True):
+        font = korean(tmp_path / "segments.shx", mark=bytes(mark))
+        return StrokeFonts(font, sample=sample).get("한")
+
+    separate = [0, 8, 0, 100, 2, 8, 90, 156, 1, 8, 0, 100, 2, 8, 30, 156, 0]
+    assert get(separate, False).columns is None
+    assert get(separate).columns == (0, 0.9, "M0 0L0 1", "M0.9 0L0.9 1")
+    # The bow's endpoints are both at x=0, but the arc reaches x=0.5
+    # and crosses a stroke at x=0.4. Its pen must stay connected.
+    crossing = get([0, 12, 0, 100, 127, 2, 8, 40, 156, 1, 8, 0, 100, 2, 8, 80, 156, 0])
+    assert "C" in crossing.path and crossing.columns is None
+
+
+@pytest.mark.parametrize("spaces,advance", [(1, 0.6666), (2, 0.5), (4, 0.5)])
+def test_spaced_hangul_heading_uses_the_space_glyph_in_preview(
+    tmp_path, spaces, advance
+):
+    from test_preview_window import symbol
+
+    fonts = [latin(tmp_path / "latin.shx"), korean(tmp_path / "big.shx")]
+    value = "한" + " " * spaces + "한"
+    raw = symbol(value).replace(b"middleline centre", b"baseline left")
+    doc = kos.loads(raw)
+    root = ET.fromstring(doc.to_svg(preview_window=True, shx_fonts=fonts))
+    label = root.find(".//{*}g[@role='img']")
+    assert label.get("aria-label") == value
+    a, b = [
+        float(node.get("transform").split("(")[1].split()[0])
+        for node in label.findall("{*}use")
+    ]
+    assert b - a == pytest.approx(1.3332 + spaces * advance)
+    live = ET.fromstring(doc.to_svg(preview_window=True)).find(".//{*}text")
+    assert "".join(live.itertext()) == value
+    if spaces == 1:
+        assert len(live) == 0
+    else:
+        assert len(live) == len(value)
+        assert float(live[-1].get("x")) - float(live[0].get("x")) == pytest.approx(
+            133.32 + spaces * 46
+        )
+    assert "<tspan" not in doc.to_svg()
+    assert "<tspan" not in doc.to_svg(preview_window=True, font_map={"*": "Custom"})

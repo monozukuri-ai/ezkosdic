@@ -545,3 +545,102 @@ def test_survey_syllables_use_the_local_baseline(side, anchor, version, offset):
     )
     assert ("cap-height 0.92" if offset else "cap-height 0.98") in node.get("style")
     assert doc.to_svg() == kos.loads(raw).to_svg()
+
+
+@pytest.mark.parametrize("spaces", [2, 4])
+def test_empty_symbol_field_retains_spaces_and_narrow_delimiters(spaces):
+    value = "(" + " " * spaces + ")"
+    doc = compressed_symbol(value, "SYMBTEXT", attribute=True)
+
+    def field(**options):
+        text = ET.fromstring(doc.to_svg(**options)).find(".//{*}text")
+        assert "".join(text.itertext()) == value
+        return text
+
+    label = field(preview_window=True)
+    assert len(label) == len(value)
+    assert label.get("y") == "37"
+    assert label.get("style").endswith("font-size-adjust:cap-height 0.88")
+    assert all(e.get("textLength") is None for e in list(label)[1:-1])
+    pitch = 66.66 / 0.75
+    assert [float(e.get("textLength")) for e in (label[0], label[-1])] == pytest.approx(
+        [0.6 * pitch] * 2
+    )
+    assert float(label.get("textLength")) == pytest.approx((0.5 * spaces + 1.2) * pitch)
+    assert field().get("y") == "50"
+    assert (
+        field(preview_window=True, font_map={"*": "Mapped"}).attrib
+        == field(font_map={"*": "Mapped"}).attrib
+    )
+
+
+def test_symbol_t_uses_a_narrow_advance_only_in_the_preview_field():
+    doc = compressed_symbol("t", "SYMBTEXT", attribute=True)
+    label = ET.fromstring(doc.to_svg(preview_window=True)).find(".//{*}text")
+    assert label.text == "t"
+    assert float(label.get("textLength")) == pytest.approx(0.5 * 0.75 * 66.66)
+    assert float(
+        ET.fromstring(doc.to_svg()).find(".//{*}text").get("textLength")
+    ) == pytest.approx(1.05 * 0.75 * 66.66)
+    other = compressed_symbol("t", "OTHER", attribute=True)
+    assert float(
+        ET.fromstring(other.to_svg(preview_window=True))
+        .find(".//{*}text")
+        .get("textLength")
+    ) == pytest.approx(1.05 * 0.75 * 66.66)
+
+
+@pytest.mark.parametrize(
+    ("value", "version", "distance"),
+    [
+        ("12A", "R15(2002)", 88.88),
+        ("123", "R15(2002)", 66.66),
+        ("12A", "R16(2004,2006)", 66.66),
+    ],
+)
+def test_r15_exit_codes_have_full_pitch_but_numeric_routes_keep_compression(
+    value, version, distance
+):
+    d = compressed_symbol(value, "SIGNTXT", attribute=True)
+    index = f"""!Drawing_Index_Information();
+!DI('도면작성소프트웨어명','AutoCAD','1','');
+!DI('도면작성소프트웨어버전','{version}','1','');
+""".encode()
+    doc = kos.loads(d.stp_bytes.replace(b"ENDSEC;", index + b"ENDSEC;", 1))
+    spans = ET.fromstring(doc.to_svg(preview_window=True)).findall(".//{*}tspan")
+    assert "".join(s.text for s in spans) == value
+    assert float(spans[1].get("x")) - float(spans[0].get("x")) == pytest.approx(
+        distance
+    )
+    assert doc.to_svg() == d.to_svg()
+
+
+def test_mixed_sign_caption_and_separate_distance_unit_use_the_symbol_grid():
+    body = symbol("m앞부터", style="SIGNTXT")
+    doc = kos.loads(body)
+    label = ET.fromstring(doc.to_svg(preview_window=True)).find(".//{*}text")
+    assert [s.text for s in label] == list("m앞부터")
+    x = [float(s.get("x")) for s in label]
+    assert x[1] - x[0] == pytest.approx(99.99)
+    assert x[2] - x[1] == pytest.approx(133.32)
+    assert "<tspan" not in doc.to_svg()
+    unit = kos.loads(symbol("m", style="SIGNTXT", width=1.8))
+    label = ET.fromstring(unit.to_svg(preview_window=True)).find(".//{*}text")
+    assert float(label.get("textLength")) == pytest.approx(1.05 * 0.9 * 66.66)
+    for align, expected in (("baseline right", 88.88), ("middleline centre", 66.66)):
+        ref = compressed_symbol("500", "SIGNTXT", attribute=True)
+        doc = kos.loads(ref.stp_bytes.replace(b"middleline centre", align.encode()))
+        spans = ET.fromstring(doc.to_svg(preview_window=True)).findall(".//{*}tspan")
+        assert float(spans[1].get("x")) - float(spans[0].get("x")) == pytest.approx(
+            expected
+        )
+
+
+def test_romanized_sign_uses_a_short_x_height_fallback_unless_mapped():
+    doc = kos.loads(symbol("Seoul", style="SIGNTXT"))
+    svg = doc.to_svg(preview_window=True)
+    label = ET.fromstring(svg).find(".//{*}text")
+    assert "".join(label.itertext()) == "Seoul"
+    assert label.get("font-family").startswith("Lato, Dotum, ")
+    assert "Lato" not in doc.to_svg()
+    assert "Lato" not in doc.to_svg(preview_window=True, font_map={"*": "Mapped"})

@@ -10,6 +10,7 @@ from itertools import product
 import numpy as np
 
 from ._preview_fit import PreviewFit
+from ._preview_live import _isolated
 from ._shx import Glyph
 from .drawing import Text
 
@@ -45,6 +46,7 @@ class StrokeFit:
     def __init__(self, fit: PreviewFit):
         self.fit = fit
         self.remaining = 32
+        self.remaining_columns = 32
 
     @cached_property
     def _field(self) -> np.ndarray:
@@ -142,6 +144,89 @@ class StrokeFit:
         delta = max(-0.5, min(0.5, measured - nominal))
         return x + (dx - change / 2) / h, y, width + change / h, cap, pen + delta / h
 
+    def columns(
+        self, t: Text, glyph: Glyph, cell: _Cell
+    ) -> list[tuple[str, float, float]] | None:
+        """Refine the heights of two separate parts of a BIGFONT syllable."""
+        x, y, w, cap, pen = cell
+        h = t.height * self.fit.grid.zoom
+        if (
+            not glyph.columns
+            or not self.remaining_columns
+            or not 20 <= h <= 135
+            or not 1.5 <= pen * h <= 9
+            or t.rotation
+            or t.slant
+            or t.mirrored
+        ):
+            return None
+        a, b, left, right = glyph.columns
+        scale = w * h / glyph.advance
+        if (b - a) * scale < pen * h + 1:
+            return None
+        self.remaining_columns -= 1
+        cx, cy = self.fit.device(t.insert)
+        origin = cx + x * h, cy - y * h
+        samples = np.array(glyph.samples)
+        xy = samples * (scale, -cap * h) + origin
+        if not np.isfinite(xy).all():
+            return None
+        pad = (0.16 + pen / 2) * h
+        first, last = xy.min(0) - pad, xy.max(0) + pad
+        if min(first) < 0 or not np.all(
+            last < (self.fit.grid.cols, self.fit.grid.rows)
+        ):
+            return None
+        x0, y0 = np.floor(first).astype(int)
+        x1, y1 = np.ceil(last).astype(int)
+        region = _isolated(self.fit.ink[y0:y1, x0:x1])
+        if not region:
+            return None
+        col, row, _ = region
+        ref = np.column_stack((col + x0 + 0.5, row + y0 + 0.5))
+        middle = origin[0] + (a + b) * scale / 2
+        if np.min(np.abs(ref[:, 0] - middle)) <= 0.5:
+            return None
+        radius = math.sqrt((pen * h / 2) ** 2 + 1 / 6)
+
+        def score(points: np.ndarray) -> int:
+            hits, total = self._footprint(points, radius)
+            return 2 * hits - total
+
+        result = []
+        gain = 0
+        for side, path in ((True, left), (False, right)):
+            pts = xy[(xy[:, 0] < middle) == side]
+            ink = ref[(ref[:, 0] < middle) == side]
+            if min(len(pts), len(ink)) < 12:
+                return None
+            low, high = pts.min(0), pts.max(0)
+            top = ink.min(0) + (pen * h - 1) / 2
+            bottom = ink.max(0) - (pen * h - 1) / 2
+            limit = min(0.16 * h, 6)
+            if (
+                np.max(np.abs(low - top)) > limit
+                or np.max(np.abs(high - bottom)) > limit
+                or high[1] - low[1] < (0.35 - pen) * h
+            ):
+                return None
+            ratio = (bottom[1] - top[1]) / (high[1] - low[1])
+            if not 0.8 < ratio < 1.2:
+                return None
+            new = pts.copy()
+            new[:, 1] = (pts[:, 1] - low[1]) * ratio + top[1]
+            change = score(new) - score(pts)
+            if (
+                change >= max(3, 0.025 * len(pts))
+                and np.mean(self._lookup(new) <= 0.6) >= 0.85
+            ):
+                gain += change
+                dy = (cy - top[1] + (low[1] - origin[1]) * ratio) / h
+                result.append((path, float(dy), float(cap * ratio)))
+            else:
+                result.append((path, y, cap))
+        return result if gain > max(8, 0.1 * len(xy)) else None
+
     def cells(
         self,
         t: Text,
@@ -177,14 +262,17 @@ class StrokeFit:
             spaced or (pixels >= 20 and t.width_factor == 1)
         )
         result = []
-        for glyph, w in zip(glyphs, advances):
+        for char, glyph, w in zip(t.text, glyphs, advances):
             cell = (x, y, w, height, pen)
             if individual and glyph.path and self.remaining:
                 fit = self._place(t, [glyph], 0.5, x, y, [w], height, pen)
                 if fit:
                     u, v, widths, h, weight = fit
+                    # The curved strokes of parentheses can occupy about
+                    # two thirds of a cell. Keep the original advance.
+                    minimum = 0.65 if char in "()" else 0.78
                     if (
-                        0.78 < widths[0] / w < 1.22
+                        minimum < widths[0] / w < 1.22
                         and abs(u - x + (widths[0] - w) / 2)
                         < (0.35 if spaced else 0.15)
                         and abs(v - y + (h - height) / 2) < 0.13

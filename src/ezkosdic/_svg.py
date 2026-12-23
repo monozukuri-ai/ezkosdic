@@ -13,7 +13,18 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 from ._fonts import ViewerFont
 from ._ir_geometry import _ellipse, _sample_spline
 from ._outline import OutlineFont
-from ._preview import preview_box, preview_triangles
+from ._preview import preview_box, preview_triangles, r15_source
+from ._preview_pen import (
+    HatchPen,
+    circular_pen,
+    dashed_curve,
+    ellipse_pen,
+    end_dash,
+    hairline,
+    narrow_band,
+    round_mark,
+    strips,
+)
 from ._shx import ShxFonts
 from ._svg_common import _n, _safe, _xy
 from ._svg_text import Lettering, draw_text
@@ -166,14 +177,9 @@ def _centered_dashes(length: float, dash: float, gap: float) -> dict[str, str]:
     period = dash + gap
     if length < period:
         return {}
-    remainder = length % period
-    first = (dash + remainder) / 2
+    first = end_dash(length, dash, gap)
     if first > dash:
-        if length < 2 * period:
-            # A single centred gap between two extended end strokes.
-            return {"stroke-dasharray": f"{_n(first)} {_n(gap)}"}
-        # Fit one more gap if the end strokes would exceed a full dash.
-        first -= period / 2
+        return {"stroke-dasharray": f"{_n(first)} {_n(gap)}"}
     return {
         "stroke-dasharray": f"{_n(dash)} {_n(gap)}",
         "stroke-dashoffset": _n(dash - first),
@@ -328,10 +334,37 @@ class _Canvas:
                         **{"stroke-width": _n(width)},
                     )
             return
-        if triangle := self.triangles.get(index):
+        if self.grid and (disk := round_mark(self.grid, g)):
+            path = disk
+            attrs["shape-rendering"] = "crispEdges"
+            attrs["transform"] = self.grid.paper_transform()
+        elif triangle := self.triangles.get(index):
             path = "M" + "L".join(map(_xy, triangle)) + "Z"
             attrs["data-preview-repair"] = "retraced-triangle"
             attrs["shape-rendering"] = "crispEdges"
+        elif self.fit and self.grid and (rim := self.fit.polygon_rim(g)):
+            rings, clear = rim
+            outline = {
+                **attrs,
+                "shape-rendering": "crispEdges",
+                "transform": self.grid.paper_transform(),
+            }
+            if clear:
+                path = "".join(
+                    "M" + "L".join(f"{x + 0.5} {y + 0.5}" for x, y in ring[:-1]) + "Z"
+                    for ring in rings
+                )
+            else:
+                path = "".join(_loop(loop) for loop in g.loops)
+            # Use even-odd for the interior, nonzero for overlapping
+            # strips at the vertices. The view clips both paths.
+            interior = {**(outline if clear else attrs), "fill-rule": "evenodd"}
+            SubElement(group, "path", interior, d=path, fill=color)
+            outline["data-preview-fit"] = "rim"
+            SubElement(
+                group, "path", outline, d="".join(map(strips, rings)), fill=color
+            )
+            return
         elif (
             self.fit
             and g.solid
@@ -358,9 +391,16 @@ class _Canvas:
         phases = self.fit.hatch_phases(g, bounds) if self.fit else {}
         for j, line in enumerate(g.pattern_lines):
             fitted = phases.get(line.id, line)
+            corner = self.fit.dot_corner if self.fit and fitted is not line else None
+            pen = HatchPen.create(self.grid, g, fitted) if self.grid else None
             if (
                 self.grid
-                and (strokes := self.grid.hatch(fitted, bounds, contains)) is not None
+                and (
+                    strokes := self.grid.hatch(
+                        fitted, bounds, contains, corner, pen=pen
+                    )
+                )
+                is not None
             ):
                 if not strokes:
                     continue
@@ -371,6 +411,18 @@ class _Canvas:
                 marks = attrs.copy()
                 if fitted is not line:
                     marks["data-preview-fit"] = "phase"
+                if pen:
+                    # The clip stays in paper coordinates. Only the pen
+                    # outlines use integer device coordinates. Adjacent
+                    # strips must accumulate even at a shared vertex.
+                    parent = SubElement(group, "g", {"clip-path": f"url(#{mask})"})
+                    marks.pop("fill-rule")
+                    marks["shape-rendering"] = "crispEdges"
+                    marks["transform"] = self.grid.paper_transform()
+                    SubElement(
+                        parent, "path", marks, d=strokes, fill=self._color(line.color)
+                    )
+                    continue
                 if (
                     self.grid.thumbnail
                     and line.dashes
@@ -489,6 +541,16 @@ class _Canvas:
                         # Keep the analytic arcs and the two source IDs.
                         detail["stroke-linecap"] = "round"
                         pen = max(pen, 1 / self.grid.zoom)
+                    elif (
+                        self.grid
+                        and not s.dashes
+                        and not blanked
+                        and (band := narrow_band(self.grid, part.curve, pen))
+                    ):
+                        detail["shape-rendering"] = "crispEdges"
+                        detail["transform"] = self.grid.paper_transform()
+                        SubElement(group, "path", detail, d=band, fill=color)
+                        continue
                     self._stroke(
                         group,
                         part.curve,
@@ -502,21 +564,84 @@ class _Canvas:
                 return
             # A zero line weight denotes a hairline. Non-scaling stroke would
             # also change dash lengths from drawing units to screen pixels.
-            if not screen and not dashes and (s.line_width or 0) <= 0:
-                attrs["vector-effect"] = "non-scaling-stroke"
-                width = 1.0
-                if (
-                    self.fit
+            # Converter styles also use tiny positive weights for hairlines.
+            # Geometric polyline widths were handled separately above.
+            if not screen and (
+                (s.line_width or 0) <= 0
+                or (
+                    self.grid
+                    and self.grid.pixel_scale != (1.0, 1.0)
+                    and not s.dashes
                     and not blanked
-                    and isinstance(g, (Circle, Arc))
-                    and (chords := self.fit.chords(g))
-                ):
-                    attrs["data-preview-fit"] = "chords"
-                    self._pixel_arc(attrs)
-                    g = chords
-                elif isinstance(g, Arc) and not blanked:
-                    self._pixel_arc(attrs)
+                    and width * self.grid.zoom < DOT_LIMIT
+                )
+            ):
+                if not blanked:
+                    path = self._hairline(group, g, attrs, color, dashes)
+                    if path is None:
+                        return
+                    g = path
+                if not dashes:
+                    width = 1.0
+                    attrs["vector-effect"] = "non-scaling-stroke"
             self._stroke(group, g, attrs, color, width, dashes, blanked)
+
+    def _hairline(
+        self,
+        group: Element,
+        g: Curve,
+        attrs: dict[str, str],
+        color: str,
+        dashes: tuple[float, ...],
+    ) -> Curve | None:
+        """Return the centreline for ordinary stroking, or emit a device pen."""
+        grid = self.grid
+        path = None
+        if dashes and isinstance(g, (Circle, Arc)):
+            if not grid or grid.pixel_scale == (1.0, 1.0):
+                return g
+            result = dashed_curve(grid, g, dashes, self.fit)
+            if not result:
+                return g
+            path, fitted = result
+            if fitted:
+                attrs["data-preview-fit"] = "subdivision"
+        elif dashes and not isinstance(g, (Line, Polyline)):
+            return g
+        elif grid and isinstance(g, Circle):
+            path = round_mark(grid, g)
+        if not path and self.fit and isinstance(g, (Circle, Arc, Ellipse)):
+            # Prefer a close match on the device grid before considering
+            # a coarser polygon that departs visibly from the circle.
+            if points := self.fit.fine_curve(g):
+                attrs["data-preview-fit"] = "subdivision"
+                path = strips(points)
+            elif not isinstance(g, Ellipse) and (chords := self.fit.chords(g)):
+                attrs["data-preview-fit"] = "chords"
+                self._pixel_arc(attrs)
+                g = chords
+        if grid and grid.pixel_scale != (1.0, 1.0):
+            if not path and grid.r15_curves:
+                if isinstance(g, (Circle, Arc)):
+                    path = circular_pen(grid, g)
+                elif isinstance(g, Ellipse):
+                    path = ellipse_pen(grid, g)
+            if isinstance(g, (Line, Polyline)) and (
+                pen := hairline(grid, g, self.fit, dashes)
+            ):
+                path, fitted = pen
+                if fitted:
+                    attrs.setdefault("data-preview-fit", "rounding")
+            if path:
+                attrs["shape-rendering"] = "crispEdges"
+                attrs["transform"] = grid.paper_transform()
+                SubElement(group, "path", attrs, d=path, fill=color)
+                return None
+            if isinstance(g, (Arc, Ellipse, Bezier)) or (
+                isinstance(g, Circle) and g.radius * grid.zoom >= 1
+            ):
+                self._pixel_arc(attrs)
+        return g
 
     def _stroke(
         self,
@@ -763,14 +888,20 @@ def render(
         if preview_window and drawing.info.preview_size:
             cols, rows = drawing.info.preview_size
             width, height = str(cols), str(rows)
-            centres = drawing.info.version == "1.1" and any(
-                field.record == "!DA"
-                and field.key == "변환소프트웨어명"
-                and field.value == "KOSDIC변환기"
-                for field in drawing.info.metadata
+            converters = {
+                f.value
+                for f in drawing.info.metadata
+                if f.record == "!DA" and f.key == "변환소프트웨어명"
+            }
+            centres = drawing.info.version == "1.1" and converters in (
+                {"KOSDIC변환기"},
+                {"KOSCAD"},
             )
             grid = ViewerWindow.preview(
-                (cols, rows), left, h - top, vw, vh, centres=centres
+                (cols, rows), left, h - top, vw, vh, centres=centres, sheetless=h == 0
+            )
+            grid.r15_curves = (
+                centres and converters == {"KOSDIC변환기"} and r15_source(drawing.info)
             )
             preview_pixel = 1 / grid.zoom
         else:
@@ -815,6 +946,13 @@ def render(
     )
     if screen:
         paper.set("shape-rendering", "crispEdges")
+    fit = None
+    if grid and preview_window and preview_png:
+        from ._preview_fit import PreviewFit
+
+        fit = PreviewFit.from_png(grid, preview_png)
+        if fit:
+            fit.prepare_arcs(drawing)
     masks: dict[int, list[str]] = {}
     full_windows: set[int] = set()
     if clip and unit_scale == 1:
@@ -825,9 +963,15 @@ def render(
                 parent = SubElement(
                     defs, "clipPath", id=names[-1], clipPathUnits="userSpaceOnUse"
                 )
-                if screen and set(v.window) == {(0, 0), (w, 0), (w, h), (0, h)}:
+                full = set(v.window) == {(0, 0), (w, 0), (w, h), (0, h)}
+                if screen and full:
                     full_windows.add(i)
                 points = grid.mask(v.window) if grid else v.window
+                if fit and full and len(drawing.views) == 1 and not v.boundary:
+                    adjusted = fit.sheet_mask(points)
+                    if adjusted != points:
+                        parent.set("data-preview-fit", "boundary")
+                        points = adjusted
                 SubElement(parent, "polygon", points=" ".join(map(_xy, points)))
             if v.boundary:
                 names.append(f"shape{i}")
@@ -845,13 +989,6 @@ def render(
             e.geometry.text for e in drawing.entities if isinstance(e.geometry, Text)
         )
         outline_font = OutlineFont(viewer_font, texts)
-    fit = None
-    if grid and preview_window and preview_png:
-        from ._preview_fit import PreviewFit
-
-        fit = PreviewFit.from_png(grid, preview_png)
-        if fit:
-            fit.prepare_arcs(drawing)
     lettering = Lettering(
         defs,
         drawing.info,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ._ir_geometry import _boundary, _inside
 from ._svg_common import _n, _xy
@@ -19,6 +20,9 @@ from .drawing import (
     Line,
     Polyline,
 )
+
+if TYPE_CHECKING:
+    from ._preview_pen import HatchPen
 
 # At thumbnail resolution a very short hatch dash is an explicit dot.
 DOT_LIMIT = 0.125
@@ -54,14 +58,27 @@ def dot_clip(fill: Fill, zoom: float) -> Callable[[XY], bool] | None:
     A snapped pixel can overlap the clip mask even when the CAD point
     was outside. Retain the SVG clip for all strokes, including dots.
     """
-    if not fill.closed or not any(
+    if not any(
         abs(v) * zoom < DOT_LIMIT
         for line in fill.pattern_lines
         for v in line.dashes[::2]
     ):
         return None
+    loops = hatch_loops(fill, 64)
+    if not loops:
+        return None
+
+    def contains(point: XY) -> bool:
+        return sum(_inside(list(point), loop) for loop in loops) % 2 == 1
+
+    return contains
+
+
+def hatch_loops(fill: Fill, budget: int) -> list[list[list[float]]] | None:
+    """Small closed boundaries made of straight segments and circular arcs."""
+    if not fill.closed:
+        return None
     loops = []
-    budget = 64
     for boundary in fill.loops:
         vertices = []
         for segment in boundary:
@@ -78,10 +95,7 @@ def dot_clip(fill: Fill, zoom: float) -> Callable[[XY], bool] | None:
         budget -= len(vertices)
         loops.append(vertices)
 
-    def contains(point: XY) -> bool:
-        return sum(_inside(list(point), loop) for loop in loops) % 2 == 1
-
-    return contains
+    return loops
 
 
 @dataclass
@@ -93,6 +107,10 @@ class ViewerWindow:
     rows: int
     thumbnail: bool = False
     remaining_hatch_strokes: int = 65_536
+    remaining_hatch_tests: int = 2_000_000
+    remaining_dashes: int = 16_384
+    remaining_chords: int = 65_536
+    r15_curves: bool = False
     pixel_scale: XY = (1.0, 1.0)
 
     @classmethod
@@ -121,6 +139,7 @@ class ViewerWindow:
         h: float,
         *,
         centres: bool = False,
+        sheetless: bool = False,
     ) -> ViewerWindow:
         """Map paper positions to the saved thumbnail's centred SVG viewBox."""
         cols, rows = size
@@ -128,10 +147,19 @@ class ViewerWindow:
         x = cols / 2 - (left + w / 2) * zoom
         y = rows / 2 + (top - h / 2) * zoom
         # The KOSDIC 1.1 converter maps both ends of the saved rectangle
-        # to pixel centres. Do not stretch a letterboxed preview to fit.
+        # to pixel centres. Allow small aspect differences in !DP (up to
+        # 2% on the short side, bounded in device pixels).
         scale = (1.0, 1.0)
-        if centres and min(size) >= 32 and max(cols - w * zoom, rows - h * zoom) <= 1.5:
-            scale = ((cols - 1) / (w * zoom), (rows - 1) / (h * zoom))
+        if centres and min(size) >= 32:
+            gap = max(cols - w * zoom, rows - h * zoom)
+            if gap <= min(3.0, max(1.5, 0.02 * min(size))):
+                scale = ((cols - 1) / (w * zoom), (rows - 1) / (h * zoom))
+            elif sheetless:
+                # A symbol with no paper can have substantial padding.
+                # Inset only the limiting dimension and preserve the aspect.
+                span = cols if cols / w <= rows / h else rows
+                factor = (span - 1) / span
+                scale = (factor, factor)
         return cls(x, y, zoom, cols, rows, thumbnail=True, pixel_scale=scale)
 
     def transform(self) -> str:
@@ -144,15 +172,30 @@ class ViewerWindow:
         my = (self.y - self.rows / 2) / self.zoom
         return f"matrix({_n(sx)} 0 0 {_n(sy)} {_n(mx * (1 - sx))} {_n(my * (1 - sy))})"
 
+    def pixel_position(self, p: XY) -> XY:
+        """Position in the original device, with pixel centres at half integers."""
+        cx, cy = self.cols / 2, self.rows / 2
+        sx, sy = self.pixel_scale
+        return (
+            cx + (self.x + p[0] * self.zoom - cx) * sx,
+            cy + (self.y - p[1] * self.zoom - cy) * sy,
+        )
+
+    @property
+    def pixel_tolerance(self) -> float:
+        # !DP corners are rounded to six decimal places. Only consider
+        # alternatives close to a pixel boundary, even at extreme zoom.
+        return min(0.15, 0.5e-6 * self.zoom * max(self.pixel_scale)) + 1e-8
+
+    def paper_transform(self) -> str:
+        """Map device pixel edges back into the uniformly scaled SVG viewBox."""
+        unit = 1 / self.zoom
+        return f"matrix({_n(unit)} 0 0 {_n(-unit)} {_n(-self.x * unit)} {_n(self.y * unit)})"
+
     def _hatch_snap(self, p: XY) -> XY:
         if self.pixel_scale == (1.0, 1.0):
             return self.snap(p)
-        cx, cy = self.cols / 2, self.rows / 2
-        sx, sy = self.pixel_scale
-        # Select the saved device pixel, then place the resulting stroke
-        # in the standard, uniformly scaled SVG viewBox.
-        u = cx + (self.x + p[0] * self.zoom - cx) * sx
-        v = cy + (self.y - p[1] * self.zoom - cy) * sy
+        u, v = self.pixel_position(p)
         return (
             (math.floor(u) + 0.5 - self.x) / self.zoom,
             (self.y - math.floor(v) - 0.5) / self.zoom,
@@ -176,16 +219,33 @@ class ViewerWindow:
         # by an antialiased clip. Extend the mask to the outer pixel edges.
         left, top = min(xs), max(ys)
         half = 0.5 / self.zoom
-        return tuple(
-            (x - half if u == left else x + half, y + half if v == top else y - half)
-            for (u, v), (x, y) in zip(points, map(self.snap, points))
-        )
+
+        def edge(p: XY) -> XY:
+            low, high = p[0] == left, p[1] == top
+            if self.pixel_scale != (1.0, 1.0):
+                # A centre on a device boundary can round either way.
+                # Include both candidates, also for one-pixel-wide views.
+                u, v = self.pixel_position(p)
+                eps = self.pixel_tolerance
+                col = math.floor(u - eps if low else u + eps)
+                row = math.floor(v - eps if high else v + eps)
+                return (
+                    (col + (0 if low else 1) - self.x) / self.zoom,
+                    (self.y - row - (0 if high else 1)) / self.zoom,
+                )
+            x, y = self.snap(p)
+            return x - half if low else x + half, y + half if high else y - half
+
+        return tuple(map(edge, points))
 
     def hatch(
         self,
         line: HatchLine,
         bounds: tuple[float, float, float, float] | None,
         contains: Callable[[XY], bool] | None = None,
+        corner: Callable[[XY, XY], XY | None] | None = None,
+        *,
+        pen: HatchPen | None = None,
     ) -> str | None:
         """Expand sparse hatches on the device grid, with a per-sheet budget.
 
@@ -227,6 +287,28 @@ class ViewerWindow:
             return None
         self.remaining_hatch_strokes -= count
         paths = []
+        if pen and not dashes:
+            tests = pen.cost * count
+            if tests > self.remaining_hatch_tests:
+                return None
+            self.remaining_hatch_tests -= tests
+            center = c * (cx - bx) + s * (cy - by)
+            for i in range(low, high + 1):
+                level = i * pitch
+                u, v = bx - s * level, by + c * level
+                for j, (a, b) in enumerate(
+                    pen.intervals(level, center - along, center + along)
+                ):
+                    # The first interval is included in the row budget.
+                    if j:
+                        if not self.remaining_hatch_strokes or count >= 8192:
+                            return None
+                        self.remaining_hatch_strokes -= 1
+                        count += 1
+                    paths.append(
+                        pen.segment((u + c * a, v + s * a), (u + c * b, v + s * b))
+                    )
+            return "".join(paths)
         for i in range(low, high + 1):
             x, y = bx + dx * i, by + dy * i
             center = c * (cx - x) + s * (cy - y)
@@ -250,13 +332,23 @@ class ViewerWindow:
                         if dot and contains and not contains(start):
                             pos = end + abs(gap)
                             continue
+                        finish = x + c * end, y + s * end
+                        if pen:
+                            paths.append(pen.segment(start, finish))
+                            pos = end + abs(gap)
+                            continue
                         p = self._hatch_snap(start)
-                        q = self._hatch_snap((x + c * end, y + s * end))
+                        q = self._hatch_snap(finish)
                         if dot and (self.thumbnail or p == q):
                             # A subpixel dot can straddle a pixel boundary.
-                            # Colour both occupied pixels fully. A stroke
-                            # between their centres would halve the opacity.
-                            for u, v in (p,) if p == q else (p, q):
+                            # Colour each occupied pixel fully. A stroke
+                            # between the centres would halve the opacity.
+                            marks: tuple[XY, ...] = (p,) if p == q else (p, q)
+                            if corner and p[0] != q[0] and p[1] != q[1]:
+                                turn = corner(p, q)
+                                if turn is not None:
+                                    marks = (p, turn, q)
+                            for u, v in marks:
                                 paths.append(
                                     f"M{_xy((u - 0.5 / self.zoom, v))}h{_n(1 / self.zoom)}"
                                 )

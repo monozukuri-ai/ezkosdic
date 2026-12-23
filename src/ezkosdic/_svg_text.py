@@ -12,6 +12,7 @@ from xml.etree.ElementTree import Element, SubElement
 
 from ._fonts import font_map_keys, substitute, svg_family
 from ._outline import VIEWER_EM, OutlineFont
+from ._preview import r15_source
 from ._shx import Glyph, ShxFonts, StrokeFonts
 from ._svg_common import _n, _safe
 from .drawing import Text
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 # character. Keep narrow punctuation and stems at their natural width.
 _CELL_ADVANCE = 1.05
 _NARROW = " Iil.:|"
+_SPACED_HANGUL = re.compile(r"[가-힣](?: {2,}[가-힣])+")
 _CELL_TEXT = re.compile(r"[ -~\u3000-\u303f\u3400-\u9fff\uac00-\ud7a3\uff01-\uffef]+")
 _X_ANCHOR = {"start": 0.0, "middle": 0.5, "end": 1.0}
 _Y_ANCHOR = {"central": 0.5, "text-before-edge": 1.0}
@@ -92,6 +94,8 @@ def _symbol_cells(
     *,
     anchor_scale: float = 1.0,
     compact: bool = False,
+    empty_pair: bool = False,
+    slash: bool = False,
 ) -> None:
     columns = [_columns(ch) for ch in t.text]
     anchor = _X_ANCHOR[attrs["text-anchor"]] * anchor_scale
@@ -103,15 +107,33 @@ def _symbol_cells(
     # Supply the total glyph advance too. Positions remain absolute and
     # the narrow punctuation and stems occupy half a cell of that advance.
     advance = sum(0.5 if ch in _NARROW else n for ch, n in zip(t.text, columns))
+    if empty_pair:
+        # Leave the blank field on its original grid. Its delimiters
+        # occupy only three fifths of a Latin cell each.
+        advance -= 2 * (1 - 0.6)
+    elif slash:
+        advance -= 1 - 0.65
     attrs["textLength"] = _n(pitch * advance)
     attrs["lengthAdjust"] = "spacingAndGlyphs"
     node = SubElement(group, "text", attrs)
     left = -anchor * sum(columns)
     for ch, count in zip(t.text, columns):
         n = 0.5 if compact and ch == "I" else count
-        span = SubElement(node, "tspan", x=_n((left + n / 2) * pitch))
+        center = left + n / 2
+        if empty_pair:
+            center += {"(": -0.15, ")": 0.06}.get(ch, 0.0)
+        span = SubElement(node, "tspan", x=_n(center * pitch))
         if ch not in _NARROW:
-            span.set("textLength", _n(_CELL_ADVANCE * pitch * n))
+            width = 0.6 if empty_pair else _CELL_ADVANCE
+            if slash:
+                # Keep the slash inside one cell, with its descender
+                # balanced against the capitals on either side.
+                if ch == "/":
+                    width = 0.65
+                    span.set("y", _n(float(attrs.get("y", "0")) - 8))
+                else:
+                    span.set("y", attrs.get("y", "0"))
+            span.set("textLength", _n(width * pitch * n))
             span.set("lengthAdjust", "spacingAndGlyphs")
         span.text = ch
         left += n
@@ -215,6 +237,14 @@ def _drafting_frame(
     return -anchor * extent, 0.98
 
 
+def _spaced_heading(t: Text) -> bool:
+    return (
+        not t.attribute
+        and t.alignment == "baseline left"
+        and _SPACED_HANGUL.fullmatch(t.text) is not None
+    )
+
+
 def _single_cap(t: Text) -> bool:
     # In the fixed-pitch style the extent often measures the face of a
     # free-standing capital. Its cell still takes the normal half pitch.
@@ -230,22 +260,6 @@ def _single_cap(t: Text) -> bool:
     )
 
 
-def _r15_source(info: Info) -> bool:
-    # The !DI source version can differ from the application writing the
-    # exchange file. Use a convention only if the index is unambiguous.
-    fields = {
-        (f.key, f.value)
-        for f in info.metadata
-        if f.group == "!DRAWING_INDEX_INFORMATION"
-        and f.record == "!DI"
-        and f.key in ("도면작성소프트웨어명", "도면작성소프트웨어버전")
-    }
-    return fields == {
-        ("도면작성소프트웨어명", "AutoCAD"),
-        ("도면작성소프트웨어버전", "R15(2002)"),
-    }
-
-
 def _preview_grid(t: Text, r15: bool = False) -> tuple[float, float]:
     """Separate the rendered cell pitch and the scale used for alignment."""
     if t.font != "dotum.ttf" or len(t.text) < 2:
@@ -259,6 +273,17 @@ def _preview_grid(t: Text, r15: bool = False) -> tuple[float, float]:
         and t.width_factor < 1
     ):
         return 1.0, 1 / t.width_factor
+    # Some R15 English place names are wider than their stored pitch.
+    # Left-anchored single words nevertheless use the same half cells.
+    if (
+        r15
+        and t.style_name == "SIGNTXT"
+        and t.attribute
+        and t.width_factor > 1
+        and t.alignment == "middleline left"
+        and re.fullmatch(r"[A-Z][a-z]+", t.text)
+    ):
+        return 1 / t.width_factor, t.width_factor
     # Compressed symbol identifiers and sign measurements behave like
     # table values. R15 place names also retain full-width syllables,
     # with the anchor still relative to the compressed box.
@@ -271,7 +296,14 @@ def _preview_grid(t: Text, r15: bool = False) -> tuple[float, float]:
                 (t.text.isascii() and t.text[0].isdigit())
                 or re.fullmatch(r"[가-힣]+[0-9]+(?:\.[0-9]+)?[A-Za-z]+", t.text)
             )
-            if place or measurement:
+            # Compressed R15 exit codes share that convention. Keep
+            # purely numeric route shields at the recorded width.
+            code = r15 and re.fullmatch(r"[0-9]{2,}[A-Z]", t.text)
+            # Right-aligned distances are followed by a separate unit.
+            distance = t.alignment == "baseline right" and re.fullmatch(
+                r"[0-9]{3}", t.text
+            )
+            if place or measurement or code or distance:
                 return 1 / t.width_factor, t.width_factor
     # Short, centred HS abbreviations use wider cells for anchoring than
     # for the letter strokes. Keep this observed offset local to previews.
@@ -312,6 +344,12 @@ def _preview_label(
         ay = float(attrs.get("y", "0")) / 100
         if live_label(fit, group, attrs, t, cells, ax, ay, bool(advances)):
             return True
+    if not advances and _spaced_heading(t):
+        # These titles retain the full Hangul pitch but use the shorter
+        # font advance for spaces (about 0.46 caps in the stroke face).
+        advances = [
+            0.46 * t.width_factor if c == " " else 2 * pitch / 100 for c in t.text
+        ]
     if advances:
         x, cap = _drafting_frame(
             t, math.fsum(advances), _X_ANCHOR[attrs["text-anchor"]], lettering.r15
@@ -329,21 +367,92 @@ def _preview_label(
             x += step
         return True
     if t.font != "Dotum.ttf":
-        attrs["style"] += ";font-size-adjust:cap-height 0.96"
+        field = (
+            t.font == "dotum.ttf"
+            and t.style_name == "SYMBTEXT"
+            and t.attribute is not None
+        )
+        sign = t.font == "dotum.ttf" and t.style_name == "SIGNTXT"
+        slash = (
+            t.font == "dotum.ttf"
+            and t.height >= 24 * pixel
+            and re.fullmatch(r"[A-Z]/[A-Z]", t.text) is not None
+        )
+        # Some browsers resolve weight 300 to a regular CJK face. Its
+        # wider stems are particularly visible on large single capitals.
+        if (
+            t.font == "dotum.ttf"
+            and t.height >= 32 * pixel
+            and len(t.text) == 1
+            and (t.text in "BDEFIKLPRT" or _single_cap(t))
+        ):
+            attrs["font-family"] = "Noto Sans CJK KR Light, " + attrs["font-family"]
+        if (
+            sign
+            and t.text.isascii()
+            and t.text[0].isupper()
+            and any(c.islower() for c in t.text)
+        ):
+            # Short lowercase bodies and descenders in Romanized names.
+            attrs["font-family"] = "Lato, " + attrs["font-family"]
+        empty_pair = bool(field and re.fullmatch(r"\( +\)", t.text))
+        cap = 0.88 if empty_pair else 0.96
+        attrs["style"] += ";font-size-adjust:cap-height " + _n(cap)
         compact = _compact_field(t)
         bearing = 8 if compact else 3
         attrs["transform"] += f" translate({_n(half - bearing)} {_n(half - 1)})"
-        if _single_cap(t):
-            attrs["textLength"] = _n(_CELL_ADVANCE * pitch)
+        if empty_pair:
+            # Parentheses descend below a Latin baseline. Centre their
+            # full ink height and preserve all spaces in the attribute.
+            attrs["y"] = _n(float(attrs.get("y", "0")) - 13)
+            _symbol_cells(
+                group, t, attrs, pitch * step, anchor_scale=align, empty_pair=True
+            )
+            return True
+        if _single_cap(t) or (field and t.text == "t") or (sign and t.text == "m"):
+            attrs["textLength"] = _n((0.5 if t.text == "t" else _CELL_ADVANCE) * pitch)
             attrs["lengthAdjust"] = "spacingAndGlyphs"
             SubElement(group, "text", attrs).text = t.text
             return True
-        if align != 1 or compact:
+        # Natural word spacing squeezes the gap between Hangul words
+        # and between a unit and its caption. Use the original grid for
+        # runs mixing full and half cells.
+        mixed = (
+            sign
+            and not t.attribute
+            and not t.text.isascii()
+            and any(c.isascii() for c in t.text)
+        )
+        if align != 1 or compact or mixed or slash:
             _symbol_cells(
-                group, t, attrs, pitch * step, anchor_scale=align, compact=compact
+                group,
+                t,
+                attrs,
+                pitch * step,
+                anchor_scale=align,
+                compact=compact,
+                slash=slash,
             )
             return True
         return False
+    # The stems of separately placed, proportional capitals sometimes
+    # overlap by design. Keep their individual baseline anchors, allowing
+    # for the wider bearing of upright strokes in the light fallback.
+    if (
+        t.font == "Dotum.ttf"
+        and not t.attribute
+        and t.alignment == "baseline left"
+        and len(t.text) == 1
+        and t.text in "BDEFHIKLMNPRT"
+        and t.height >= 32 * pixel
+    ):
+        attrs["font-family"] = "Noto Sans CJK KR Light, " + attrs["font-family"]
+        attrs["style"] += ";font-size-adjust:cap-height 1"
+        attrs["transform"] += (
+            f" translate({_n(half - 4)} 0) scale({_n(1.06 * t.width_factor)} 1)"
+        )
+        SubElement(group, "text", attrs).text = t.text
+        return True
     # Keep the font's own advances in this spelling of the style. Allow
     # for the side bearings of the live fallback at thumbnail resolution.
     attrs["style"] += ";font-size-adjust:cap-height 1"
@@ -498,7 +607,7 @@ class Lettering:
         self.fit = fit
         self.viewer_text = viewer_text or screen
         self.legacy = info.version == "1.1"
-        self.r15 = self.legacy and bool(preview_pixel) and _r15_source(info)
+        self.r15 = self.legacy and bool(preview_pixel) and r15_source(info)
         self.stroke_fit: StrokeFit | None = None
         if fit and shx_fonts and self.legacy:
             from ._preview_letters import StrokeFit
@@ -602,6 +711,11 @@ class Lettering:
         else:
             stretch, align = _preview_grid(t, self.r15)
             advances = [step * stretch * _columns(ch) for ch in t.text]
+            if 0 < pixel <= 1 and _spaced_heading(t):
+                advances = [
+                    min(w, g.advance * t.width_factor) if c == " " else w
+                    for c, g, w in zip(t.text, glyphs, advances)
+                ]
             extent = math.fsum(advances)
             origin = -ax * align * extent - 0.03
             if _compact_field(t):
@@ -624,7 +738,41 @@ class Lettering:
                 u, v, width, cap, weight = (
                     fitted[i] if fitted else (x, y, advance, height, pen)
                 )
+                # Parentheses and the narrow lowercase t keep their
+                # natural stroke aspect within a full symbol cell.
+                if (
+                    not fitted
+                    and 0 < pixel <= 1
+                    and t.font == "dotum.ttf"
+                    and t.style_name == "SYMBTEXT"
+                    and char in "()t"
+                    and (0.5 if char == "t" else 0.65) * width
+                    <= glyph.advance * cap
+                    < width
+                ):
+                    u += (width - glyph.advance * cap) / 2
+                    width = glyph.advance * cap
                 sx = width / glyph.advance
+                if (
+                    fitted
+                    and self.stroke_fit
+                    and "가" <= char <= "힣"
+                    and (parts := self.stroke_fit.columns(t, glyph, fitted[i]))
+                ):
+                    for path, bottom, part_height in parts:
+                        SubElement(
+                            label,
+                            "path",
+                            {
+                                "d": path,
+                                "transform": f"translate({_n(u)} {_n(bottom)}) scale({_n(sx)} {_n(part_height)})",
+                                "stroke-width": _n(
+                                    weight / math.sqrt(sx * part_height)
+                                ),
+                            },
+                        )
+                    x += advance
+                    continue
                 if fixed_pen:
                     name, residual = self._cell(char, glyph, sx / cap)
                     sx = cap * residual

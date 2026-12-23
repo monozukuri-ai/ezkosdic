@@ -15,26 +15,55 @@ from io import BytesIO
 
 try:
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageColor
 except ImportError as exc:
     raise ImportError("Install ezkosdic[preview] for preview_fit") from exc
 
+from ._preview_pen import Pixel, arc_segments, ellipse_axes, pen_bias
 from ._svg_viewer import DOT_LIMIT, ViewerWindow
-from .drawing import XY, Arc, Circle, Drawing, Fill, HatchLine, Polyline
+from .drawing import XY, Arc, Circle, Drawing, Ellipse, Fill, HatchLine, Polyline
 
 _TURNS = (8, 12, 16, 24)
+_DENSE_STEPS = 600
 
 
-def _segments(sweep: float, per_turn: int) -> int:
-    return max(1, math.floor(abs(sweep) * per_turn / math.tau + 0.5))
+def _pen_samples(
+    points: np.ndarray, limit: int
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Sample each device segment and return the position and direction.
+
+    Count a shared vertex once, at the start of the next segment. Round
+    as in the SVG strip, including ties on negative steps.
+    """
+    delta = np.diff(points, axis=0)
+    steps = np.abs(delta).max(axis=1)
+    total = int(steps.sum())
+    if not 0 < total <= limit:
+        return None
+    index = np.repeat(np.arange(len(delta)), steps)
+    offset = np.arange(total) - (np.cumsum(steps) - steps)[index]
+    lower = np.fromiter(
+        (pen_bias(dx, dy) < 0 for dx, dy in delta.tolist()), bool, count=len(delta)
+    )
+    # The repeated indices exclude zero-length chords.
+    m = steps[index, None]
+    direction = delta[index]
+    shift = (2 * direction * offset[:, None] + m - lower[index, None]) // (2 * m)
+    return points[index] + shift, direction
 
 
 class PreviewFit:
-    def __init__(self, grid: ViewerWindow, ink: np.ndarray):
+    def __init__(
+        self, grid: ViewerWindow, ink: np.ndarray, rgb: np.ndarray | None = None
+    ):
         self.grid = grid
         self.ink = ink
+        self._rgb = rgb
         self.remaining_labels = 32
         self.remaining_curves = 512
+        self.remaining_segments = 512
+        self.remaining_arc_samples = 500_000
+        self.remaining_rim_samples = 65_536
         self._arcs: dict[Arc, Polyline | None] = {}
         self.remaining_pairs = 2_000_000
         self.remaining_hatch_pixels = 4_000_000
@@ -62,11 +91,117 @@ class PreviewFit:
         ink = np.any(rgb != background, axis=2)
         if votes < 3 or not 8 <= ink.sum() <= ink.size * 0.4:
             return None
-        return cls(grid, ink)
+        return cls(grid, ink, rgb)
+
+    def label_ink(self, color: str, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+        """Separate a coloured label from a touching frame, if possible."""
+        crop = self.ink[y0:y1, x0:x1]
+        # A monochrome export can retain the original colour in its CAD
+        # style. Only narrow the search when that colour really occurs.
+        if self._rgb is not None and color != "black" and crop.size <= 65_536:
+            rgb = self._rgb[y0:y1, x0:x1]
+            same = crop & np.all(rgb == ImageColor.getrgb(color), axis=2)
+            if same.any():
+                return same
+        return crop
 
     def device(self, pt: XY) -> XY:
         g = self.grid
         return g.x + pt[0] * g.zoom, g.y - pt[1] * g.zoom
+
+    def sheet_mask(self, mask: tuple[XY, ...]) -> tuple[XY, ...]:
+        """Resolve a one-pixel margin on a single full-sheet window.
+
+        Rounded sheet extents can cut off a hairline at the edge of the
+        thumbnail. Only include the outermost row or column if a stroke
+        runs along it. Keep larger margins and all interior clips.
+        """
+        g = self.grid
+        if g.pixel_scale == (1.0, 1.0):
+            return mask
+
+        def stroke(line: np.ndarray) -> bool:
+            return bool(np.any(line[:-2] & line[1:-1] & line[2:]))
+
+        # The mask already lies on device pixel edges, in paper units.
+        xs, ys = zip(*mask)
+        left, right = min(xs), max(xs)
+        top, bottom = max(ys), min(ys)
+        u, v = self.device((left, top))
+        r, b = self.device((right, bottom))
+        dx: dict[float, float] = {}
+        dy: dict[float, float] = {}
+        if abs(u - 1) < 1e-6 and stroke(self.ink[:, 0]):
+            dx[left] = -g.x / g.zoom
+        if abs(r - g.cols + 1) < 1e-6 and stroke(self.ink[:, -1]):
+            dx[right] = (g.cols - g.x) / g.zoom
+        if abs(v - 1) < 1e-6 and stroke(self.ink[0]):
+            dy[top] = g.y / g.zoom
+        if abs(b - g.rows + 1) < 1e-6 and stroke(self.ink[-1]):
+            dy[bottom] = (g.y - g.rows) / g.zoom
+        return tuple((dx.get(x, x), dy.get(y, y)) for x, y in mask)
+
+    def segment(
+        self, starts: list[Pixel], ends: list[Pixel]
+    ) -> tuple[Pixel, Pixel] | None:
+        """Resolve rounding ties only when one line is clearly supported."""
+        if not self.remaining_segments:
+            return None
+        self.remaining_segments -= 1
+        best = second = 0.0
+        result = None
+        for a in starts:
+            for b in ends:
+                x, y = a
+                u, v = b
+                length = max(abs(u - x), abs(v - y))
+                if length < 4:
+                    continue
+                n = min(32, length)
+                bias = length - int(pen_bias(u - x, v - y) < 0)
+                hits = 0
+                for j in range(n + 1):
+                    step = round(j * length / n)
+                    col = x + (2 * (u - x) * step + bias) // (2 * length)
+                    row = y + (2 * (v - y) * step + bias) // (2 * length)
+                    if 0 <= col < self.grid.cols and 0 <= row < self.grid.rows:
+                        hits += int(self.ink[row, col])
+                score = hits / (n + 1)
+                if score > best:
+                    best, second = score, best
+                    result = a, b
+                else:
+                    second = max(second, score)
+        return result if best >= 0.8 and best - second >= 0.2 else None
+
+    def reverse_ties(self, a: Pixel, b: Pixel) -> bool:
+        """Check whether a straight stroke was traversed the other way.
+
+        Compare only the repeated halfway positions that change under
+        reversal. Endpoints, width and all other samples are identical.
+        """
+        if not self.remaining_segments:
+            return False
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        count = math.gcd(dx, dy)
+        if count < 3 or not dx or not dy:
+            return False
+        bias = pen_bias(dx, dy)
+        if bias == pen_bias(-dx, -dy):
+            return False
+        self.remaining_segments -= 1
+        steep = abs(dy) > abs(dx)
+        n = min(16, count)
+        votes = 0
+        for i in range(n):
+            # One tie at the midpoint of each reduced step sequence.
+            t = 2 * (i * count // n) + 1
+            x = a[0] + t * dx // (2 * count)
+            y = a[1] + t * dy // (2 * count)
+            u, v = x + int(steep), y + int(not steep)
+            if 0 <= x and u < self.grid.cols and 0 <= y and v < self.grid.rows:
+                votes += int(self.ink[v, u]) - int(self.ink[y, x])
+        return (votes if bias < 0 else -votes) >= 0.8 * n
 
     def _near(self, points: np.ndarray) -> np.ndarray:
         """Distance to foreground pixel centres in a small neighbourhood."""
@@ -104,7 +239,7 @@ class PreviewFit:
                 break
         for arcs in groups.values():
             votes = [
-                {n for n in _TURNS if _segments(a.sweep, n) == len(path.points) - 1}
+                {n for n in _TURNS if arc_segments(a.sweep, n) == len(path.points) - 1}
                 for a in arcs
                 if (path := self._arcs[a])
             ]
@@ -135,7 +270,7 @@ class PreviewFit:
         # Only consider alternatives that move the ink by at least a pixel.
         radius = curve.radius * self.grid.zoom
         turns = (turn,) if turn else _TURNS
-        counts = sorted({_segments(sweep, n) for n in turns})
+        counts = sorted({arc_segments(sweep, n) for n in turns})
         if (
             not math.isfinite(radius)
             or radius * (1 - math.cos(sweep / counts[0] / 2)) < 1
@@ -189,6 +324,223 @@ class PreviewFit:
                 else:
                     result = Polyline(vertices, False)
         return result
+
+    def _smooth_pen(
+        self, start: float, sweep: float, center: XY, axes: np.ndarray, length: float
+    ) -> int:
+        """Estimate edge hits minus misses for the existing crisp SVG arc."""
+        # Sample at least twice per pixel and check neighbouring centres
+        # within half a pixel. Count each device pixel only once.
+        theta = start + sweep * np.linspace(0, 1, int(2 * length) + 2)
+        xy = center + np.column_stack((np.cos(theta), np.sin(theta))) @ axes
+        x, y = xy[:, :1], xy[:, 1:]
+        u = np.floor(x).astype(np.int64) + (-1, 0, 1, 0, 0)
+        v = np.floor(y).astype(np.int64) + (0, 0, 0, -1, 1)
+        near = (u + 0.5 - x) ** 2 + (v + 0.5 - y) ** 2 <= 0.25
+        near &= (0 <= u) & (u < self.grid.cols) & (0 <= v) & (v < self.grid.rows)
+        indices = np.unique(v[near] * self.grid.cols + u[near])
+        return 2 * int(np.count_nonzero(self.edge.ravel()[indices])) - len(indices)
+
+    def fine_curve(self, curve: Circle | Arc | Ellipse) -> tuple[Pixel, ...] | None:
+        """Check the device pen along a finely subdivided hairline.
+
+        Only consider deviations below one pixel before quantisation.
+        Circular arcs use equal steps per quadrant. Ellipses may have
+        an odd number of steps around a full turn.
+        """
+        if self.grid.pixel_scale == (1.0, 1.0) or not self.remaining_arc_samples:
+            return None
+        elliptical = isinstance(curve, Ellipse)
+        if isinstance(curve, Ellipse):
+            projected = ellipse_axes(self.grid, curve)
+            if not projected:
+                return None
+            u, v, radius = projected
+            axes = np.array((u, v))
+            theta, sweep = curve.start_param, curve.sweep
+        else:
+            theta, sweep = (
+                (curve.start_angle, curve.sweep)
+                if isinstance(curve, Arc)
+                else (0.0, math.tau)
+            )
+            scale = self.grid.zoom * curve.radius
+            sx, sy = self.grid.pixel_scale
+            radius = scale * max(sx, sy)
+            axes = np.array(((scale * sx, 0.0), (0.0, -scale * sy)))
+        center = self.grid.pixel_position(curve.center)
+        length = radius * abs(sweep)
+        if (
+            not math.isfinite(theta)
+            or not 0 < abs(sweep) <= math.tau + 1e-7
+            or not 5 <= radius <= 4096
+            or not 14 <= length <= 2048
+            or not all(abs(v) < 2**30 for v in center)
+        ):
+            return None
+        # A second family of saved curves has a sagitta near 0.01 px.
+        # Rounding those vertices still affects the intermediate pixels.
+        # Bound both searches and charge for every candidate's vertices.
+        step = 1 if elliptical else 4
+        candidates = {arc_segments(sweep, n) for n in range(12, 241, step)}
+        counts = []
+        for n in sorted(candidates):
+            sagitta = radius * (1 - math.cos(sweep / (2 * n)))
+            coarse = 0.04 <= sagitta <= 0.125 if elliptical else 0.04 <= sagitta < 1
+            if (n <= 104 and coarse) or 1 / 160 <= sagitta <= 0.01:
+                counts.append((n, sagitta))
+        # Some saved arcs have a fixed, very fine subdivision independent
+        # of their sweep. Test it only when consecutive vertices can be
+        # at most one device cell apart in either coordinate.
+        dense = not elliptical and length <= _DENSE_STEPS
+        if dense:
+            counts.append((_DENSE_STEPS, 0.0))
+        cost = sum(math.ceil(length) + n for n, _ in counts)
+        if not isinstance(curve, Circle):
+            cost += 5 * (int(2 * length) + 2)
+        if not counts or cost > self.remaining_arc_samples:
+            return None
+        self.remaining_arc_samples -= cost
+        # The extra ellipse candidates can line up with other edges in a
+        # crowded symbol. Require nearly complete support in that case.
+        best = 0.98 if elliptical else 0.8
+        pixels = 0
+        selected = None
+        for n, sagitta in counts:
+            if best == 1 and n != _DENSE_STEPS:
+                continue
+            angles = theta + np.arange(n + 1) * (sweep / n)
+            xy = center + np.column_stack((np.cos(angles), np.sin(angles))) @ axes
+            points = np.floor(xy + 1e-8).astype(np.int64)
+            if abs(sweep) == math.tau:
+                points[-1] = points[0]
+            if n == _DENSE_STEPS:
+                # Repeated vertices in a single pixel add no ink.
+                keep = np.any(points[1:] != points[:-1], axis=1)
+                points = points[np.r_[True, keep]]
+                samples = points[:-1]
+                if len(samples) < length:
+                    continue
+            else:
+                pen = _pen_samples(points, math.ceil(length) + n)
+                if pen is None:
+                    continue
+                samples, _ = pen
+            total = len(samples)
+            x, y = samples.T
+            visible = (0 <= x) & (x < self.grid.cols) & (0 <= y) & (y < self.grid.rows)
+            support = int(np.count_nonzero(self.edge[y[visible], x[visible]])) / total
+            # Coarser steps can displace more than half a pixel. Demand
+            # at least 90% support and prefer a close, finer alternative.
+            if sagitta > 0.5:
+                support -= 0.1
+            if n == _DENSE_STEPS:
+                # Dense chords can visit both sides of a pixel corner.
+                # Require nearly complete edge support and a clear gain
+                # in hits minus misses over the less dense alternative.
+                if support < 0.98 or (
+                    selected is not None
+                    and (2 * support - 1) * total
+                    <= (2 * best - 1) * pixels + 0.05 * total
+                ):
+                    continue
+            elif support <= best:
+                continue
+            best = support
+            selected, pixels = points, total
+        if selected is None:
+            return None
+        if not isinstance(curve, Circle):
+            # Short overlapping arcs can support several subdivisions.
+            # Require a clear gain over the smooth, one-pixel SVG pen.
+            smooth = self._smooth_pen(theta, sweep, center, axes, length)
+            if (2 * best - 1) * pixels <= smooth + 0.05 * pixels:
+                return None
+        return tuple((int(x), int(y)) for x, y in selected)
+
+    def polygon_rim(self, fill: Fill) -> tuple[list[tuple[Pixel, ...]], bool] | None:
+        """Test a one-pixel outline around every ring of a solid fill.
+
+        Require support along the entire boundary. Only snap the interior
+        when the outside of the proposed contour is mostly clear. An
+        outline can also meet a wider stroke, a hole or another polygon.
+        """
+        grid = self.grid
+        if (
+            grid.pixel_scale == (1.0, 1.0)
+            or not fill.closed
+            or not fill.solid
+            or fill.pattern_lines
+            or not 1 <= len(fill.loops) <= 16
+        ):
+            return None
+        rings = []
+        clear = True
+        for loop in fill.loops:
+            if len(loop) != 1 or not isinstance(curve := loop[0].geometry, Polyline):
+                return None
+            count = len(curve.points)
+            if not curve.closed or not 3 <= count <= min(
+                64, self.remaining_rim_samples
+            ):
+                return None
+            self.remaining_rim_samples -= count
+            xy = np.floor(np.array(list(map(grid.pixel_position, curve.points))) + 1e-8)
+            if not np.all((xy >= 0) & (xy < (grid.cols, grid.rows))):
+                return None
+            points = xy.astype(np.int64)
+            if not np.array_equal(points[0], points[-1]):
+                points = np.vstack((points, points[0]))
+            x, y = points.T
+            area = int(x[:-1] @ y[1:] - y[:-1] @ x[1:])
+            if not area:
+                return None
+            pen = _pen_samples(points, min(self.remaining_rim_samples, 2048))
+            if pen is None:
+                return None
+            samples, directions = pen
+            n = len(samples)
+            self.remaining_rim_samples -= n
+            x, y = samples.T
+            if (
+                n < 12
+                or not np.all(self.ink[y, x])
+                or 4 * np.count_nonzero(self.edge[y, x]) < n
+            ):
+                return None
+            rings.append(tuple((int(u), int(v)) for u, v in points))
+            if clear:
+                # Step one pixel outwards across the minor axis of each
+                # segment, taking the winding of this ring into account.
+                dx, dy = directions.T
+                steep = np.abs(dx) < np.abs(dy)
+                sign = 1 if area > 0 else -1
+                u = x + sign * np.sign(dy) * steep
+                v = y - sign * np.sign(dx) * ~steep
+                valid = (0 <= u) & (u < grid.cols) & (0 <= v) & (v < grid.rows)
+                outside = int(np.count_nonzero(self.ink[v[valid], u[valid]]))
+                clear = 10 * outside <= n
+        return rings, clear
+
+    def dot_corner(self, p: XY, q: XY) -> XY | None:
+        """Resolve the crossing order of a dot straddling two pixel edges."""
+        # The snapped ends are already on the fitted lattice. Between
+        # diagonally adjacent pixels the pen may visit one of two corners.
+        # Only connect them when the endpoints and a unique turn agree.
+        x, y = map(math.floor, self.device(p))
+        u, v = map(math.floor, self.device(q))
+        if (
+            abs(x - u) != 1
+            or abs(y - v) != 1
+            or min(x, y, u, v) < 0
+            or max(x, u) >= self.grid.cols
+            or max(y, v) >= self.grid.rows
+            or not self.ink[y, x]
+            or not self.ink[v, u]
+            or self.ink[y, u] == self.ink[v, x]
+        ):
+            return None
+        return (q[0], p[1]) if self.ink[y, u] else (p[0], q[1])
 
     def hatch_phases(
         self, fill: Fill, bounds: tuple[float, float, float, float] | None

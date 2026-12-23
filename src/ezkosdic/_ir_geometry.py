@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from itertools import pairwise
 from typing import Any
 
@@ -147,9 +148,10 @@ def _boundary(curve: Curve, notes: set[str]) -> list[list[float]]:
     return [list(p) for p in _sample_spline(curve)]
 
 
-def _inside(point: list[float], loop: list[list[float]]) -> bool:
-    x, y = point[:2]
-    inside = False
+def _crossings(
+    y: float, loop: list[list[float]], *, tangent_tol: float = 0.0
+) -> Iterator[float]:
+    """Scanline intersections with half-open intervals at shared vertices."""
     previous = loop[-1]
     for vertex in loop:
         x0, y0 = previous[:2]
@@ -157,8 +159,8 @@ def _inside(point: list[float], loop: list[list[float]]) -> bool:
         bulge = previous[2] if len(previous) == 3 else 0.0
         previous = vertex
         if not bulge:
-            if (y0 > y) != (y1 > y) and x < (x1 - x0) * (y - y0) / (y1 - y0) + x0:
-                inside = not inside
+            if (y0 > y) != (y1 > y):
+                yield (x1 - x0) * (y - y0) / (y1 - y0) + x0
             continue
         # Bulges emitted by _arc_vertices span at most a quarter turn.
         # Split at an interior y-extremum, then intersect each monotone
@@ -172,10 +174,19 @@ def _inside(point: list[float], loop: list[list[float]]) -> bool:
             levels.insert(1, cy + math.copysign(radius, (y0 - cy) + (y1 - cy)))
         for low, high in pairwise(levels):
             if (low > y) != (high > y):
-                dx = math.sqrt(max(0.0, radius * radius - (y - cy) ** 2))
-                if x < cx + math.copysign(dx, (high - low) * bulge):
-                    inside = not inside
-    return inside
+                # Resolving a tangent in large world coordinates can produce
+                # two spurious roots after projection. Only device pens opt
+                # into coalescing roots within the input precision.
+                if tangent_tol and abs(radius - abs(y - cy)) <= tangent_tol:
+                    dx = 0.0
+                else:
+                    dx = math.sqrt(max(0.0, radius * radius - (y - cy) ** 2))
+                yield cx + math.copysign(dx, (high - low) * bulge)
+
+
+def _inside(point: list[float], loop: list[list[float]]) -> bool:
+    x, y = point[:2]
+    return sum(x < hit for hit in _crossings(y, loop)) % 2 == 1
 
 
 def _fill(fill: Fill, notes: set[str]) -> dict[str, Any]:

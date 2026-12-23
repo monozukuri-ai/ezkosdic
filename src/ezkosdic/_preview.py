@@ -4,8 +4,28 @@ from __future__ import annotations
 
 import math
 from itertools import pairwise
+from typing import TYPE_CHECKING
 
 from .drawing import XY, Drawing, DrawingEntity, Fill, Polyline
+
+if TYPE_CHECKING:
+    from .document import Info
+
+
+def r15_source(info: Info) -> bool:
+    # The !DI source version can differ from the application writing the
+    # exchange file. Use a convention only if the index is unambiguous.
+    fields = {
+        (f.key, f.value)
+        for f in info.metadata
+        if f.group == "!DRAWING_INDEX_INFORMATION"
+        and f.record == "!DI"
+        and f.key in ("도면작성소프트웨어명", "도면작성소프트웨어버전")
+    }
+    return fields == {
+        ("도면작성소프트웨어명", "AutoCAD"),
+        ("도면작성소프트웨어버전", "R15(2002)"),
+    }
 
 
 def _retraced_corners(item: DrawingEntity) -> tuple[XY, ...]:

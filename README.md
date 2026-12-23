@@ -221,14 +221,45 @@ symbol = ezkosdic.readfile("symbol.kos", preview=True)
 symbol.write_svg("symbol.svg", preview_window=True)
 ```
 
+For KOSDIC 1.1 files whose `!DA` converter is `KOSDIC변환기` or `KOSCAD`,
+the renderer aligns the preview rectangle to pixel centres when the
+aspect ratios agree within a few pixels. It preserves large margins.
+Hairlines use one-pixel vector strips with both endpoints included.
+When a stroke passes halfway between two pixels, the renderer estimates
+which one the converter selected from the slope and direction. For solid
+lines the converter grid treats a style weight below 1/8 pixel as a
+hairline. A narrow geometric band keeps both edges, including on small
+rounded corners. This device grid is specific to the saved resolution.
+Use the ordinary paper SVG for continuous zoom and printing.
+
+For `KOSDIC변환기` files whose drawing index identifies AutoCAD
+`R15(2002)`, the preview estimates circular hairlines with equal steps
+per quadrant, targeting a maximum deviation of 0.1 pixel on a full
+turn before rounding. Elliptical hairlines use equal parameter steps
+along the source axes. The renderer estimates at least 33 steps per
+turn and allows odd counts. These rules are empirical. `preview_fit`
+can refine the subdivision when the thumbnail shows clear edges.
+
 At thumbnail resolution the renderer centres simple dashes on open arcs
-and fits a whole number of repeats around a circle. A small solid dot
-formed by two adjacent, diameter-wide semicircles retains both arcs
-and a one-pixel minimum pen. The renderer expands sparse
-hatches to clipped strokes and tests the positions of dots against
-small closed boundaries, including holes. A subpixel mark can occupy
-two pixels when its ends straddle a pixel boundary. Dense hatches
-use SVG patterns.
+and fits a whole number of repeats around a circle. On the converter grid
+it places dashes, dots and chain marks by their distance along the original
+curve before rounding each mark. Straight dotted lines keep both endpoints.
+Dotted arcs use the remaining length for a short stroke at each end.
+Dense repeats can appear continuous. Unsupported patterns and runs that
+exceed the expansion limits keep the ordinary SVG stroke.
+
+A small solid dot formed by two adjacent, diameter-wide semicircles
+retains both arcs and a one-pixel minimum pen. Some symbols use solid
+disks for sand grains. On the converter grid, tiny disks and hollow
+circles use eight rim positions when each chord fits in one pixel.
+Only disks fill the interior.
+
+Sparse hatches expand to clipped strokes. On the converter grid, the
+renderer intersects continuous rows with small line and circular arc
+boundaries before rounding the endpoints. The SVG clip preserves holes.
+A subpixel dot can span adjacent pixels when it crosses a pixel boundary.
+Dense hatches use SVG patterns.
+
 For KOSCAD 1.1 it can recover two retraced solid triangles sharing a
 rectangle's diagonal. These paths carry `data-preview-repair`. With
 `preview=False` the window still works in drawing units without pixel
@@ -257,10 +288,19 @@ Inspect the SVG's `data-preview-fit` attributes to see what changed.
 
 | Value | Adjustment |
 | --- | --- |
-| `live` | Align individual capitals, digits, Hangul syllables and the height of a hyphen while keeping the text selectable. |
-| `lettering` | Align the supplied SHX strokes in the local frame of a label, including rotated labels. |
-| `phase` | Shift a repeating family of sand dots while preserving its angle, row spacing, stagger and dash pattern. |
+| `live` | Align selectable capitals, digits, Hangul syllables, hyphens and slashes. Separate ink from a differently coloured frame and check adjoining digit strokes for gaps. |
+| `lettering` | Align supplied SHX strokes in a label's local frame. Separate parts of an upright Hangul glyph can have different heights when there is a clear gap. |
+| `phase` | Align the repeat origin of a sand hatch and resolve dots crossing a pixel corner. Preserve the angle, spacing, stagger and dash pattern. |
+| `rounding` | Resolve uncertainty at a line endpoint or a sequence of half-pixel ties when supported by the saved view. |
 | `chords` | Display a circle or circular arc as inscribed chords when the saved view shows straight facets. |
+| `subdivision` | Select finer chords for a circular or elliptical hairline supported by the saved edges. Each chord deviates by less than a pixel before rounding. |
+| `rim` | Draw a one-pixel outline on a solid polygon when all of its rings match the saved view. Only align the interior to snapped vertices if the outside of the contour is clear. |
+| `boundary` | Include an outer row or column when the sole full-sheet window leaves a one-pixel margin and the saved image shows a stroke along that edge. Partial windows and explicit clipping shapes keep their masks. |
+
+Some saved circular arcs use very short steps even for a partial turn.
+For arcs up to 600 pixels long the renderer also tests a 600-step
+subdivision. It requires at least 98% of the proposed pen positions to
+match visible edges and removes consecutive duplicate vertices.
 
 The renderer keeps the source text, including characters missing from
 the thumbnail. It falls back to the ordinary preview for unsupported or
@@ -279,6 +319,11 @@ separate fallback lists. DXF stores the collection file and
 the face together, for example `gulim.ttc` and
 [Dotum](https://learn.microsoft.com/en-us/typography/font-list/dotum).
 The source font stays available as `Text.font`.
+
+At preview resolution the renderer also positions spaced Hangul headings
+and compressed sign labels. Depending on the lettering, it can request
+Lato, Ubuntu, Noto Sans or Noto Sans CJK KR Light. Live text appearance
+depends on the available local fonts and the SVG renderer.
 
 Use `font_map` to select a local CSS family for SVG or a font file name
 for IR and DXF. Keys match the source file name, then the stem, ignoring
