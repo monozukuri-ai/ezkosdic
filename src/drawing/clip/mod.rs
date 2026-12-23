@@ -133,7 +133,7 @@ fn inside(edges: &[Edge], p: Point) -> bool {
 }
 
 fn warn(drawing: &mut Drawing, code: &'static str, id: Option<u64>, msg: &str) -> ShapeResult<()> {
-    if drawing.diagnostics.len() >= 4096 {
+    if drawing.diagnostics.len() >= crate::MAX_DIAGNOSTICS {
         return Err(Problem::Limit);
     }
     drawing.diagnostics.push(Diagnostic::new(code, msg, id));

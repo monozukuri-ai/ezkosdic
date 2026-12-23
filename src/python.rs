@@ -1,4 +1,4 @@
-use crate::{Document, Encoding, Error, Options, MAX_FILE_BYTES};
+use crate::{Document, Encoding, Error, Options, MAX_ENTITIES, MAX_FILE_BYTES, MAX_TOKENS};
 use pyo3::{
     exceptions::{PyKeyError, PyValueError},
     prelude::*,
@@ -173,6 +173,8 @@ impl NativeDocument {
 #[pymodule]
 fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MAX_FILE_BYTES", MAX_FILE_BYTES)?;
+    m.add("MAX_ENTITIES", MAX_ENTITIES)?;
+    m.add("MAX_TOKENS", MAX_TOKENS)?;
     m.add("ParseError", py.get_type::<ParseError>())?;
     m.add_class::<NativeDocument>()?;
     m.add_function(wrap_pyfunction!(parse_bytes, m)?)?;

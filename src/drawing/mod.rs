@@ -241,6 +241,11 @@ pub(super) enum Problem {
 type ShapeResult<T> = std::result::Result<T, Problem>;
 
 const MAX_DEPTH: usize = 48;
+// Clipping one edge against a rectangular camera window costs about fifteen
+// units. This leaves room for about two million edges, twice the number of
+// instances that the reader accepts.
+const MAX_WORK: usize = 30_000_000;
+const MAX_EMITTED: usize = crate::MAX_ENTITIES;
 #[derive(Default)]
 struct Budget {
     work: usize,
@@ -250,14 +255,14 @@ struct Budget {
 impl Budget {
     fn charge(&mut self, n: usize) -> ShapeResult<()> {
         self.work = self.work.checked_add(n).ok_or(Problem::Limit)?;
-        if self.work > 3_000_000 {
+        if self.work > MAX_WORK {
             return Err(Problem::Limit);
         }
         Ok(())
     }
     fn emit(&mut self) -> ShapeResult<()> {
         self.emitted += 1;
-        if self.emitted > 400_000 {
+        if self.emitted > MAX_EMITTED {
             return Err(Problem::Limit);
         }
         Ok(())

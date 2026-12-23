@@ -206,7 +206,7 @@ pub(super) fn build(doc: &Document, options: DrawingOptions, viewer: bool) -> Re
 
 impl Builder<'_> {
     fn warn(&mut self, code: &'static str, id: Option<u64>, message: &str) -> ShapeResult<()> {
-        if self.drawing.diagnostics.len() >= 4096 {
+        if self.drawing.diagnostics.len() >= crate::MAX_DIAGNOSTICS {
             return Err(Problem::Limit);
         }
         self.drawing

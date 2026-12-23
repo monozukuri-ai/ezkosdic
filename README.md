@@ -594,7 +594,10 @@ curves. `joined-spline-fill` reports small gaps closed between fitted
 splines. Original Part 21 records remain available through `raw_entity()`.
 
 Input limits include 128 MiB for both the file and expanded STEP data,
-8 MiB for the header, 400,000 instances and four million preview pixels.
+8 MiB for the header, one million instances, 16 million tokens and four
+million preview pixels. One drawing request can place up to one million
+primitives. Input beyond a limit raises `ParseError` with a message that
+starts with `limit exceeded`.
 The reader never fetches external files. It has no KOSDIC writer.
 
 ## Development

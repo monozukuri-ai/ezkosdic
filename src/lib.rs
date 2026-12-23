@@ -82,7 +82,9 @@ impl Diagnostic {
 
 pub const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_TOKENS: usize = 4_000_000;
-pub const MAX_ENTITIES: usize = 400_000;
+pub const MAX_TOKENS: usize = 16_000_000;
+pub const MAX_ENTITIES: usize = 1_000_000;
 pub const MAX_NESTING: usize = 64;
 pub const MAX_PREVIEW_PIXELS: u64 = 4_000_000;
+/// Diagnostics kept while reading a document or resolving one drawing.
+pub const MAX_DIAGNOSTICS: usize = 65_536;

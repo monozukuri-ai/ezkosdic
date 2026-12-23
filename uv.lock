@@ -159,7 +159,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cad2d-ir", marker = "extra == 'dxf'", specifier = ">=0.23.1,<0.24" },
+    { name = "cad2d-ir", marker = "extra == 'dxf'", specifier = ">=0.23.1,<0.25" },
     { name = "ezdxf", marker = "extra == 'dxf'", specifier = ">=1.4,<2" },
     { name = "ezdxf", marker = "extra == 'shx'", specifier = ">=1.4,<2" },
     { name = "fonttools", marker = "extra == 'viewer'", specifier = ">=4.46,<5" },

@@ -1,4 +1,4 @@
-use crate::{Diagnostic, Encoding, Error, Record, Result, Value};
+use crate::{Diagnostic, Encoding, Error, Record, Result, Value, MAX_DIAGNOSTICS};
 use encoding_rs::EUC_KR;
 use std::borrow::Cow;
 use stepq::p21::{decode_string, Literal, Param, Span};
@@ -34,7 +34,7 @@ impl Decoder {
         id: Option<u64>,
         offset: Option<usize>,
     ) -> Result<()> {
-        if self.diagnostics.len() >= 4096 {
+        if self.diagnostics.len() >= MAX_DIAGNOSTICS {
             return Err(Error::Limit("read diagnostics"));
         }
         let mut diag = Diagnostic::new(code, message, id);

@@ -1,6 +1,8 @@
 from typing import Any
 
 MAX_FILE_BYTES: int
+MAX_ENTITIES: int
+MAX_TOKENS: int
 
 class ParseError(ValueError): ...
 
