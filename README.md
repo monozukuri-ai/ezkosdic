@@ -634,3 +634,7 @@ fell back to live text. It also verifies each label and glyph reference.
 Use `--jobs 4` to run large directories in parallel. The report can
 include local filenames on failure. Keep reports containing private
 information local.
+
+## License
+
+ezkosdic is distributed under the [MIT License](LICENSE).

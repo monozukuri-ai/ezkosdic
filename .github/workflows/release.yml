@@ -64,6 +64,7 @@ jobs:
           uv pip check
           version=$(python -c 'import os; from packaging.version import Version; print(Version(os.environ["CARGO_VERSION"]))')
           test "$(ezkosdic --version)" = "$version"
+          cmp LICENSE <(tar -xOzf "dist/ezkosdic-$version.tar.gz" "ezkosdic-$version/LICENSE")
           python -m pytest -q
           echo "version=$version" >> "$GITHUB_OUTPUT"
           python -c 'from importlib.metadata import version; print("maturin=" + version("maturin"))' >> "$GITHUB_OUTPUT"
@@ -143,7 +144,7 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Verify platform coverage, stable ABI and package metadata
+      - name: Verify platform coverage, stable ABI, metadata and licenses
         working-directory: dist
         env:
           VERSION: ${{ needs.source.outputs.version }}
@@ -151,11 +152,15 @@ jobs:
           python -m pip install "twine==7.0.0" "abi3audit==0.0.26"
           python - <<'PY'
           import os
+          import tarfile
+          from email.parser import BytesHeaderParser
           from pathlib import Path
+          from zipfile import ZipFile
 
-          version = os.environ["VERSION"]
-          prefix = f"ezkosdic-{version}-cp310-abi3-"
-          expected = {Path(f"ezkosdic-{version}.tar.gz")}
+          package = "ezkosdic-" + os.environ["VERSION"]
+          prefix = f"{package}-cp310-abi3-"
+          sdist = Path(f"{package}.tar.gz")
+          expected = {sdist}
           for platform in (
               "manylinux*_x86_64", "manylinux*_aarch64",
               "macosx_*_x86_64", "macosx_*_arm64", "win_amd64", "win_arm64",
@@ -166,6 +171,20 @@ jobs:
               expected.add(matches[0])
           if set(Path(".").iterdir()) != expected:
               raise SystemExit("Missing sdist or unexpected files in release bundle")
+
+          def check_license(path, metadata):
+              headers = BytesHeaderParser().parsebytes(metadata)
+              if headers["License-Expression"] != "MIT" or "LICENSE" not in headers.get_all("License-File", []):
+                  raise SystemExit(f"{path}: missing MIT license metadata")
+
+          with tarfile.open(sdist) as archive:
+              check_license(sdist, archive.extractfile(f"{package}/PKG-INFO").read())
+              license_text = archive.extractfile(f"{package}/LICENSE").read()
+          for path in sorted(expected - {sdist}):
+              with ZipFile(path) as wheel:
+                  check_license(path, wheel.read(f"{package}.dist-info/METADATA"))
+                  if wheel.read(f"{package}.dist-info/licenses/LICENSE") != license_text:
+                      raise SystemExit(f"{path}: LICENSE differs from the sdist")
           PY
           abi3audit --strict --verbose ./*.whl
           python -m twine check --strict ./*.whl ./*.tar.gz

@@ -4,10 +4,11 @@ version = "0.1.0-alpha.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Read KOSDIC construction drawings from KOS and STEP Part 21"
+license = "MIT"
 repository = "https://github.com/monozukuri-ai/ezkosdic"
 publish = false
 include = [
-    "/Cargo.toml", "/Cargo.lock", "/pyproject.toml", "/README.md",
+    "/Cargo.toml", "/Cargo.lock", "/pyproject.toml", "/README.md", "/LICENSE",
     "/src/**/*.rs", "/src/ezkosdic/*.py", "/src/ezkosdic/*.pyi", "/src/ezkosdic/py.typed",
     "/tests/*.py", "/tests/*.rs", "/scripts/*.py", "/examples/plate.stp", "/examples/layout.stp",
     "/examples/layout.svg",
