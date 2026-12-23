@@ -7,6 +7,7 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from pathlib import PureWindowsPath
+from typing import TYPE_CHECKING
 from xml.etree.ElementTree import Element, SubElement
 
 from ._fonts import font_map_keys, substitute, svg_family
@@ -14,6 +15,11 @@ from ._outline import VIEWER_EM, OutlineFont
 from ._shx import Glyph, ShxFonts, StrokeFonts
 from ._svg_common import _n, _safe
 from .drawing import Text
+
+if TYPE_CHECKING:
+    from ._preview_fit import PreviewFit
+    from ._preview_letters import StrokeFit
+    from .document import Info
 
 # A small allowance for the side bearings around the ink of a Dotum
 # character. Keep narrow punctuation and stems at their natural width.
@@ -40,7 +46,7 @@ def _columns(value: str) -> int:
     )
 
 
-def _symbol_pitch(t: Text) -> float | None:
+def _symbol_pitch(t: Text, *, thumbnail: bool = False) -> float | None:
     # The KOSCAD 1.1 library records the same gap for Dotum even when
     # PLANAR_EXTENT measures the attribute tag instead of its displayed value.
     # The observed full-width pitch already includes that gap. Do not apply
@@ -52,7 +58,8 @@ def _symbol_pitch(t: Text) -> float | None:
         and t.text
         and PureWindowsPath(t.font or "").name.casefold() == "dotum.ttf"
         and math.isclose(t.spacing, 0.3332 * width, rel_tol=1e-6)
-        and _CELL_TEXT.fullmatch(t.text)
+        # In a thumbnail the plus-minus sign occupies one Latin cell.
+        and _CELL_TEXT.fullmatch(t.text.replace("±", "+") if thumbnail else t.text)
         and all(_columns(ch) for ch in t.text)
     ):
         return (width + t.spacing) / 2
@@ -84,6 +91,7 @@ def _symbol_cells(
     pitch: float,
     *,
     anchor_scale: float = 1.0,
+    compact: bool = False,
 ) -> None:
     columns = [_columns(ch) for ch in t.text]
     anchor = _X_ANCHOR[attrs["text-anchor"]] * anchor_scale
@@ -99,13 +107,37 @@ def _symbol_cells(
     attrs["lengthAdjust"] = "spacingAndGlyphs"
     node = SubElement(group, "text", attrs)
     left = -anchor * sum(columns)
-    for ch, n in zip(t.text, columns):
+    for ch, count in zip(t.text, columns):
+        n = 0.5 if compact and ch == "I" else count
         span = SubElement(node, "tspan", x=_n((left + n / 2) * pitch))
         if ch not in _NARROW:
             span.set("textLength", _n(_CELL_ADVANCE * pitch * n))
             span.set("lengthAdjust", "spacingAndGlyphs")
         span.text = ch
         left += n
+
+
+def _field_pitch(t: Text) -> float:
+    """Measured width per Latin cell, in units of the nominal half pitch."""
+    name = t.attribute.tag if t.attribute else t.text
+    if not name or not name.isascii() or not t.extent:
+        return 0.0
+    return t.extent[0] / (len(name) * t.height * t.width_factor * 0.6666)
+
+
+def _compact_field(t: Text) -> bool:
+    # Short ASCII keys and values in compact WGTXT rows use the symbol
+    # pitch. Long table fields and decimal columns retain drafting cells.
+    name = t.attribute.tag if t.attribute else t.text
+    return (
+        t.font == "dotum.ttf"
+        and t.style_name == "WGTXT"
+        and len(name) <= 8
+        and t.text.isascii()
+        and " " not in t.text
+        and "." not in t.text
+        and 0.8 <= _field_pitch(t) <= 1.1
+    )
 
 
 def _drafting_advances(t: Text) -> list[float] | None:
@@ -122,13 +154,28 @@ def _drafting_advances(t: Text) -> list[float] | None:
         and t.text.isascii()
         and t.text.isdigit()
     )
+    if t.font != "dotum.ttf" or _compact_field(t):
+        return None
+    # Survey annotations can have a bilingual field tag, e.g. a Latin
+    # abbreviation followed by the Korean quantity. Their digits occupy
+    # a full cap height even on rotated, multi-word lines.
+    tag = t.attribute.tag if t.attribute else ""
+    survey = (
+        t.style_name == "WGTXT"
+        and bool(re.match(r"[A-Za-z]+[가-힣]", tag))
+        and any(c.isdigit() for c in t.text)
+        and _columns(t.text) <= 32
+    )
+    if survey:
+        return [
+            (10 if c in ".,:" else 18 if c == " " else 21 if c.isascii() else 28) / 21
+            for c in t.text
+        ]
+    wide = t.style_name == "WMTXT" and bool(tag) and 1.2 <= _field_pitch(t) <= 1.65
     if (
-        t.font != "dotum.ttf"
-        or (t.style_name not in _DRAFTING_STYLES and not number)
+        (t.style_name not in _DRAFTING_STYLES and not number and not wide)
         or _columns(t.text) > 12
-        or (
-            t.attribute and not t.attribute.tag.isascii() and t.style_name != "LANETEXT"
-        )
+        or (not tag.isascii() and t.style_name != "LANETEXT")
     ):
         return None
     # On a 21-unit cap the observed pitch is about 20 units for a
@@ -141,40 +188,91 @@ def _drafting_advances(t: Text) -> list[float] | None:
         else 1.0
     )
     return [
-        (10 if c in ".,:" else 12 if c == " " else 20 if c.isascii() else 28)
+        (10 if c in ".,:I" else 12 if c == " " else 20 if c.isascii() else 28)
         * factor
         / 21
         for c in t.text
     ]
 
 
-def _drafting_length(t: Text, extent: float) -> float:
-    """The attribute's anchor is measured before expanding its cells."""
+def _drafting_frame(
+    t: Text, extent: float, anchor: float, r15: bool
+) -> tuple[float, float]:
+    """Return a run's local origin and cap height for either text renderer."""
     if t.attribute and t.style_name in _TABLE_STYLES:
+        # Table anchors are measured before expanding the cells.
         extent *= t.width_factor
-    return extent
+    if (
+        r15
+        and t.attribute
+        and t.style_name == "WGTXT"
+        and t.alignment in ("baseline left", "baseline right")
+        and re.fullmatch(r"[가-힣]+", t.text)
+    ):
+        # R15 Hangul survey labels straddle the start or end point by
+        # about a quarter cap. The correction rotates with the baseline.
+        return -anchor * extent + (anchor - 0.5) / 2, 0.92
+    return -anchor * extent, 0.98
 
 
-def _preview_grid(t: Text) -> tuple[float, float]:
+def _single_cap(t: Text) -> bool:
+    # In the fixed-pitch style the extent often measures the face of a
+    # free-standing capital. Its cell still takes the normal half pitch.
+    return (
+        t.font == "dotum.ttf"
+        and not t.attribute
+        and len(t.text) == 1
+        and "A" <= t.text <= "Z"
+        and t.text not in _NARROW
+        and t.width_factor <= 1
+        and t.extent is not None
+        and 0.5 < t.extent[0] / t.height < 1.3
+    )
+
+
+def _r15_source(info: Info) -> bool:
+    # The !DI source version can differ from the application writing the
+    # exchange file. Use a convention only if the index is unambiguous.
+    fields = {
+        (f.key, f.value)
+        for f in info.metadata
+        if f.group == "!DRAWING_INDEX_INFORMATION"
+        and f.record == "!DI"
+        and f.key in ("도면작성소프트웨어명", "도면작성소프트웨어버전")
+    }
+    return fields == {
+        ("도면작성소프트웨어명", "AutoCAD"),
+        ("도면작성소프트웨어버전", "R15(2002)"),
+    }
+
+
+def _preview_grid(t: Text, r15: bool = False) -> tuple[float, float]:
     """Separate the rendered cell pitch and the scale used for alignment."""
     if t.font != "dotum.ttf" or len(t.text) < 2:
         return 1.0, 1.0
-    # Compressed symbol identifiers and sign measurements behave like
-    # table values. Route numbers and place names retain their box width.
+    # Centre compressed room labels on the uncompressed run. Their
+    # letters still use the stored width factor.
     if (
-        t.attribute
+        t.style_name == "TXT-T"
+        and t.alignment == "middleline centre"
+        and not t.attribute
         and t.width_factor < 1
-        and (
-            t.style_name == "SYMBTEXT"
-            or (
-                t.style_name == "SIGNTXT"
-                and t.text.isascii()
-                and len(t.text) > 3
-                and t.text[0].isdigit()
-            )
-        )
     ):
-        return 1 / t.width_factor, t.width_factor
+        return 1.0, 1 / t.width_factor
+    # Compressed symbol identifiers and sign measurements behave like
+    # table values. R15 place names also retain full-width syllables,
+    # with the anchor still relative to the compressed box.
+    if t.attribute and t.width_factor < 1:
+        if t.style_name == "SYMBTEXT":
+            return 1 / t.width_factor, t.width_factor
+        if t.style_name == "SIGNTXT":
+            place = r15 and re.fullmatch("[가-힣]+", t.text)
+            measurement = len(t.text) > 3 and (
+                (t.text.isascii() and t.text[0].isdigit())
+                or re.fullmatch(r"[가-힣]+[0-9]+(?:\.[0-9]+)?[A-Za-z]+", t.text)
+            )
+            if place or measurement:
+                return 1 / t.width_factor, t.width_factor
     # Short, centred HS abbreviations use wider cells for anchoring than
     # for the letter strokes. Keep this observed offset local to previews.
     if (
@@ -186,22 +284,40 @@ def _preview_grid(t: Text) -> tuple[float, float]:
         and t.text.isalpha()
         and t.text.isupper()
     ):
-        return 1.0, 1.3
+        return 1.0, 1.375 if len(t.text) == 4 else 1.3
     return 1.0, 1.0
 
 
 def _preview_label(
-    group: Element, t: Text, attrs: dict[str, str], pixel: float, pitch: float
+    group: Element,
+    t: Text,
+    attrs: dict[str, str],
+    pixel: float,
+    pitch: float,
+    lettering: Lettering,
 ) -> bool:
     """Position a live KOSCAD 1.1 symbol on the saved thumbnail grid."""
     # Use the same half-pixel origin as the stroke renderer. Both offsets
     # are in the local 100-unit cap frame, before rotation and shear.
     half = 50 * pixel / t.height
     attrs["style"] = "font-kerning:none;font-variant-ligatures:none"
-    if advances := _drafting_advances(t):
-        attrs["style"] += ";font-size-adjust:cap-height 0.98"
-        attrs["transform"] += f" translate({_n(half)} {_n(half)})"
-        x = -_X_ANCHOR[attrs["text-anchor"]] * _drafting_length(t, math.fsum(advances))
+    advances = _drafting_advances(t)
+    fit = lettering.fit
+    step, align = _preview_grid(t, lettering.r15)
+    if fit:
+        from ._preview_live import live_label
+
+        cells = advances or [_columns(c) * step * pitch / 100 for c in t.text]
+        ax = _X_ANCHOR[attrs["text-anchor"]] * align
+        ay = float(attrs.get("y", "0")) / 100
+        if live_label(fit, group, attrs, t, cells, ax, ay, bool(advances)):
+            return True
+    if advances:
+        x, cap = _drafting_frame(
+            t, math.fsum(advances), _X_ANCHOR[attrs["text-anchor"]], lettering.r15
+        )
+        attrs["style"] += ";font-size-adjust:cap-height " + _n(cap)
+        attrs["transform"] += f" translate({_n(half)} {_n(half - (0.98 - cap) * 50)})"
         attrs["text-anchor"] = "middle"
         node = SubElement(group, "text", attrs)
         for char, step in zip(t.text, advances):
@@ -214,18 +330,36 @@ def _preview_label(
         return True
     if t.font != "Dotum.ttf":
         attrs["style"] += ";font-size-adjust:cap-height 0.96"
-        attrs["transform"] += f" translate({_n(half - 3)} {_n(half - 1)})"
-        step, align = _preview_grid(t)
-        if align != 1:
-            _symbol_cells(group, t, attrs, pitch * step, anchor_scale=align)
+        compact = _compact_field(t)
+        bearing = 8 if compact else 3
+        attrs["transform"] += f" translate({_n(half - bearing)} {_n(half - 1)})"
+        if _single_cap(t):
+            attrs["textLength"] = _n(_CELL_ADVANCE * pitch)
+            attrs["lengthAdjust"] = "spacingAndGlyphs"
+            SubElement(group, "text", attrs).text = t.text
+            return True
+        if align != 1 or compact:
+            _symbol_cells(
+                group, t, attrs, pitch * step, anchor_scale=align, compact=compact
+            )
             return True
         return False
     # Keep the font's own advances in this spelling of the style. Allow
     # for the side bearings of the live fallback at thumbnail resolution.
     attrs["style"] += ";font-size-adjust:cap-height 1"
-    attrs["transform"] += (
-        f" translate({_n(half - 1)} {_n(half)}) scale({_n(1.08 * t.width_factor)} 1)"
-    )
+    attrs["transform"] += f" translate({_n(half - 1)} {_n(half)})"
+    if (
+        t.style_name == "WGTXT"
+        and t.attribute
+        and _columns(t.text) > _columns(t.attribute.tag)
+        and re.search(r"[0-9]\.[0-9]", t.text)
+    ):
+        # Water levels can be much longer than the field name measured
+        # in PLANAR_EXTENT. Anchor the full value at the symbol pitch.
+        attrs["textLength"] = _n(_CELL_ADVANCE * pitch * _columns(t.text))
+        attrs["lengthAdjust"] = "spacingAndGlyphs"
+    else:
+        attrs["transform"] += f" scale({_n(1.08 * t.width_factor)} 1)"
     SubElement(group, "text", attrs).text = _safe(t.text)
     return True
 
@@ -346,7 +480,7 @@ class Lettering:
     def __init__(
         self,
         defs: Element,
-        version: str | None,
+        info: Info,
         font_map: Mapping[str, str] | None,
         shx_fonts: ShxFonts,
         viewer_text: bool,
@@ -354,15 +488,27 @@ class Lettering:
         screen: bool = False,
         outline_font: OutlineFont | None = None,
         preview_pixel: float | None = None,
+        fit: PreviewFit | None = None,
     ) -> None:
         self.defs = defs
         self.fonts = font_map_keys(font_map)
         self.screen = screen
         self.outline_font = outline_font
         self.preview_pixel = preview_pixel
+        self.fit = fit
         self.viewer_text = viewer_text or screen
-        self.legacy = version == "1.1"
-        self.stroke_fonts = StrokeFonts(shx_fonts, screen=screen) if shx_fonts else None
+        self.legacy = info.version == "1.1"
+        self.r15 = self.legacy and bool(preview_pixel) and _r15_source(info)
+        self.stroke_fit: StrokeFit | None = None
+        if fit and shx_fonts and self.legacy:
+            from ._preview_letters import StrokeFit
+
+            self.stroke_fit = StrokeFit(fit)
+        self.stroke_fonts = (
+            StrokeFonts(shx_fonts, screen=screen, sample=self.stroke_fit is not None)
+            if shx_fonts
+            else None
+        )
         self.defined: set[str] = set()
         self.cell_scales: dict[str, list[float]] = {}
         self.stroke_rule = False
@@ -428,6 +574,7 @@ class Lettering:
             and t.text.isascii()
             and t.extent
             and 0.5 < t.extent[0] / t.height < 1.3
+            and not (pixel and _single_cap(t))
         ):
             # An isolated letter can carry a measured advance of its own.
             step = t.extent[0] / t.height
@@ -440,36 +587,47 @@ class Lettering:
         if draft:
             advances = draft
             extent = math.fsum(advances)
-            length = _drafting_length(t, extent)
+            origin, height = _drafting_frame(t, extent, ax, self.r15)
             # The narrow final stem of a number has a long pen-up tail.
             # Exclude the excess side bearing when centring the field.
             if t.attribute and t.text[-1].isdigit():
                 tail = 1 - glyphs[-1].ink_end / glyphs[-1].advance
-                length -= max(0.0, tail - 0.2) * advances[-1]
-            bearing = ax * (length - extent)
-            height = 0.98
+                origin += ax * max(0.0, tail - 0.2) * advances[-1]
             pen = max(0.01, pixel)
         elif t.font == "Dotum.ttf":
             advances = [g.advance * t.width_factor * 0.98 for g in glyphs]
             extent = math.fsum(advances)
-            bearing = 0.01
+            origin = -ax * extent - 0.01
             fixed_pen = False
         else:
-            stretch, align = _preview_grid(t)
+            stretch, align = _preview_grid(t, self.r15)
             advances = [step * stretch * _columns(ch) for ch in t.text]
             extent = math.fsum(advances)
-            bearing = 0.03 + ax * (align - 1) * extent
+            origin = -ax * align * extent - 0.03
+            if _compact_field(t):
+                # The stem advances half a cell. Centre the field using
+                # the nominal run length before shortening the advance.
+                advances = [v / 2 if c == "I" else v for c, v in zip(t.text, advances)]
+                origin = -ax * extent - 0.08
             # Keep the natural pen of an isolated lowercase letter.
             fixed_pen = len(t.text) != 1 or not t.text.islower()
-        x = -ax * extent + pixel / 2 - bearing
+        x = origin + pixel / 2
         y = -ay + (1 - height) / 2 - pixel / 2
+        fitted = None
+        if self.stroke_fit:
+            fitted = self.stroke_fit.cells(t, glyphs, ax, x, y, advances, height, pen)
+            if fitted:
+                label.set("data-preview-fit", "lettering")
         label.set("shape-rendering", "crispEdges")
-        for char, glyph, width in zip(t.text, glyphs, advances):
+        for i, (char, glyph, advance) in enumerate(zip(t.text, glyphs, advances)):
             if glyph.path:
+                u, v, width, cap, weight = (
+                    fitted[i] if fitted else (x, y, advance, height, pen)
+                )
                 sx = width / glyph.advance
                 if fixed_pen:
-                    name, residual = self._cell(char, glyph, sx / height)
-                    sx = height * residual
+                    name, residual = self._cell(char, glyph, sx / cap)
+                    sx = cap * residual
                 else:
                     name, residual = self._cell(char, glyph, 1.0)
                     sx *= residual
@@ -478,11 +636,11 @@ class Lettering:
                     "use",
                     {
                         "xlink:href": f"#{name}",
-                        "transform": f"translate({_n(x)} {_n(y)}) scale({_n(sx)} {_n(height)})",
-                        "stroke-width": _n(pen / math.sqrt(sx * height)),
+                        "transform": f"translate({_n(u)} {_n(v)}) scale({_n(sx)} {_n(cap)})",
+                        "stroke-width": _n(weight / math.sqrt(sx * cap)),
                     },
                 )
-            x += width
+            x += advance
 
     def strokes(
         self,
@@ -524,7 +682,9 @@ class Lettering:
         ax = _X_ANCHOR[anchor]
         ay = _Y_ANCHOR.get(baseline, 0.0)
         pitch = (
-            _symbol_pitch(t) if self.preview_pixel is not None and self.legacy else None
+            _symbol_pitch(t, thumbnail=True)
+            if self.preview_pixel is not None and self.legacy
+            else None
         )
         if stacked:
             # A vertical KOSDIC glyph starts at the top centre of its cell.
@@ -643,7 +803,11 @@ def draw_text(group: Element, t: Text, color: str, lettering: Lettering) -> None
         if baseline in ("central", "text-before-edge"):
             attrs["dominant-baseline"] = "alphabetic"
             attrs["y"] = "50" if baseline == "central" else "100"
-    pitch = _symbol_pitch(t) if lettering.legacy else None
+    pitch = (
+        _symbol_pitch(t, thumbnail=lettering.preview_pixel is not None)
+        if lettering.legacy
+        else None
+    )
     advance = _text_advance(t)
     omit_last_gap = False
     if pitch is not None:
@@ -654,7 +818,7 @@ def draw_text(group: Element, t: Text, color: str, lettering: Lettering) -> None
                 pixel
                 and 0 < pixel <= t.height
                 and len(t.text) <= 64
-                and _preview_label(group, t, attrs, pixel, pitch / scale)
+                and _preview_label(group, t, attrs, pixel, pitch / scale, lettering)
             ):
                 return
         # Short Latin symbol names use half-width cells. Keep the same

@@ -141,6 +141,11 @@ def _parser() -> argparse.ArgumentParser:
                 help="Use the saved KOSCAD !DP viewing rectangle for vector output",
             )
             framing.add_argument(
+                "--preview-fit",
+                action="store_true",
+                help="Fit vector display parameters to the saved KOSCAD thumbnail (preview extra)",
+            )
+            framing.add_argument(
                 "--viewer-size",
                 metavar="WIDTHxHEIGHT",
                 type=_viewer_size,
@@ -205,7 +210,8 @@ def _convert(args: argparse.Namespace) -> bytes:
     doc = readfile(
         args.input,
         strict=not args.recover,
-        preview=cmd in ("preview", "inspect") or (cmd == "svg" and args.preview_window),
+        preview=cmd in ("preview", "inspect")
+        or (cmd == "svg" and (args.preview_window or args.preview_fit)),
         encoding=args.encoding,
     )
     if cmd == "inspect":
@@ -229,6 +235,7 @@ def _convert(args: argparse.Namespace) -> bytes:
             viewer_text=args.viewer_text,
             viewer_size=args.viewer_size,
             preview_window=args.preview_window,
+            preview_fit=args.preview_fit,
             viewer_font=(args.viewer_font, args.font_index or 0)
             if args.viewer_font is not None
             else None,

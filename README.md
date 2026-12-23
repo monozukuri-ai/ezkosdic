@@ -25,6 +25,10 @@ For IR validation and DXF output, install the optional dependencies.
 python -m pip install '.[dxf]'
 ```
 
+For [saved preview matching](#matching-a-saved-thumbnail), install
+`python -m pip install '.[preview]'`. Add `shx` as in `'.[preview,shx]'`
+to supply your own stroke fonts.
+
 ## Read a drawing
 
 The [small plate example](examples/plate.stp) is a hand-authored test file
@@ -217,12 +221,55 @@ symbol = ezkosdic.readfile("symbol.kos", preview=True)
 symbol.write_svg("symbol.svg", preview_window=True)
 ```
 
-At thumbnail resolution the renderer fits dash patterns to pixels and
-expands sparse hatches to clipped strokes. Dense hatches use SVG patterns.
+At thumbnail resolution the renderer centres simple dashes on open arcs
+and fits a whole number of repeats around a circle. A small solid dot
+formed by two adjacent, diameter-wide semicircles retains both arcs
+and a one-pixel minimum pen. The renderer expands sparse
+hatches to clipped strokes and tests the positions of dots against
+small closed boundaries, including holes. A subpixel mark can occupy
+two pixels when its ends straddle a pixel boundary. Dense hatches
+use SVG patterns.
 For KOSCAD 1.1 it can recover two retraced solid triangles sharing a
 rectangle's diagonal. These paths carry `data-preview-repair`. With
 `preview=False` the window still works in drawing units without pixel
 adjustments. Missing, conflicting or unsupported windows raise `ValueError`.
+
+### Matching a saved thumbnail
+
+Use `preview_fit=True` when you want to match the appearance of a saved
+KOSCAD thumbnail. It implies `preview_window=True`. This option uses NumPy
+and Pillow to estimate display parameters from the embedded image. The
+output still consists of vector paths and text.
+
+```python
+import ezkosdic
+
+doc = ezkosdic.readfile("symbol.kos", preview=True)
+doc.write_svg("matched.svg", preview_fit=True)
+doc.write_svg(
+    "matched-strokes.svg",
+    preview_fit=True,
+    shx_fonts=["KOSDICES.shx", "KOSDICHS.shx"],
+)
+```
+
+Inspect the SVG's `data-preview-fit` attributes to see what changed.
+
+| Value | Adjustment |
+| --- | --- |
+| `live` | Align individual capitals, digits, Hangul syllables and the height of a hyphen while keeping the text selectable. |
+| `lettering` | Align the supplied SHX strokes in the local frame of a label, including rotated labels. |
+| `phase` | Shift a repeating family of sand dots while preserving its angle, row spacing, stagger and dash pattern. |
+| `chords` | Display a circle or circular arc as inscribed chords when the saved view shows straight facets. |
+
+The renderer keeps the source text, including characters missing from
+the thumbnail. It falls back to the ordinary preview for unsupported or
+ambiguous features and when no bitmap is available. Estimates are bounded
+per sheet. A stale or low-resolution image can still be misleading.
+Use `preview_window=True` alone for a comparison independent of the image
+content. Neither preview option changes the parsed geometry, paper
+drawing, IR or DXF. Choose only one of `--preview-window`, `--preview-fit`
+and `--viewer-size` on the command line.
 
 ### Fonts and text placement
 
@@ -316,8 +363,15 @@ numeric attributes in `GENERAL` balloons. For compressed `STXT` and
 `WSTXT` table rows, the width factor positions the attribute value while
 the digits keep their full pitch. Some sign measurements and `SYMBTEXT`
 identifiers use a similar correction. Mixed identifiers reserve two
-half-width cells per Hangul syllable. The estimated alignment of centred
-`HS` abbreviations also applies only in this mode.
+half-width cells per Hangul syllable. In `SIGNTXT` place names, an
+AutoCAD R15 source recorded in the drawing index also indicates full
+syllable advances. Compressed `TXT-T` room labels and short `HS` codes
+can have different widths for centring and display. For `WGTXT` and
+`WMTXT` fields the renderer distinguishes short keys from wider drafting
+values using the source tag and its extent. In a level annotation
+such as `WL (±) 0.00`, the sign takes one Latin cell. For R15 Hangul
+survey attributes the preview shifts the start or end anchor along
+the local baseline, including rotated labels.
 The original authoring font and the saved preview can differ from the
 font reference in the file.
 
@@ -462,6 +516,7 @@ ezkosdic svg examples/plate.stp --viewer-size 1246x785 -o client.svg
 ezkosdic svg examples/plate.stp --viewer-size 1246x785 --viewer-font NotoSansCJK-Regular.ttc --font-index 1 -o outline.svg
 ezkosdic svg examples/plate.stp --shx-font KOSDICES.shx --shx-font KOSDICHS.shx -o strokes.svg
 ezkosdic svg symbol.kos --preview-window -o symbol.svg
+ezkosdic svg symbol.kos --preview-fit --shx-font KOSDICES.shx --shx-font KOSDICHS.shx -o matched.svg
 ezkosdic dxf examples/layout.stp --space layout --native-annotations -o sheet.dxf
 ezkosdic dxf examples/layout.stp --space paper --clip-tolerance 0.001 -o flat.dxf
 ezkosdic dxf examples/layout.stp --space paper --stroke-mode outline -o print.dxf

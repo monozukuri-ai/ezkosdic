@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
+from ._ir_geometry import _boundary, _inside
 from ._svg_common import _n, _xy
 from .drawing import (
     XY,
@@ -17,6 +19,9 @@ from .drawing import (
     Line,
     Polyline,
 )
+
+# At thumbnail resolution a very short hatch dash is an explicit dot.
+DOT_LIMIT = 0.125
 
 
 def hatch_bounds(fill: Fill) -> tuple[float, float, float, float] | None:
@@ -43,6 +48,42 @@ def hatch_bounds(fill: Fill) -> tuple[float, float, float, float] | None:
     return left, bottom, right, top
 
 
+def dot_clip(fill: Fill, zoom: float) -> Callable[[XY], bool] | None:
+    """Test dot centres against small, exact, even-odd hatch boundaries.
+
+    A snapped pixel can overlap the clip mask even when the CAD point
+    was outside. Retain the SVG clip for all strokes, including dots.
+    """
+    if not fill.closed or not any(
+        abs(v) * zoom < DOT_LIMIT
+        for line in fill.pattern_lines
+        for v in line.dashes[::2]
+    ):
+        return None
+    loops = []
+    budget = 64
+    for boundary in fill.loops:
+        vertices = []
+        for segment in boundary:
+            curve = segment.geometry
+            if not isinstance(curve, (Polyline, Line, Circle, Arc)):
+                return None
+            if isinstance(curve, Polyline) and len(curve.points) > budget + 1:
+                return None
+            vertices.extend(_boundary(curve, set()))
+            if len(vertices) > budget:
+                return None
+        if len(vertices) < 3:
+            return None
+        budget -= len(vertices)
+        loops.append(vertices)
+
+    def contains(point: XY) -> bool:
+        return sum(_inside(list(point), loop) for loop in loops) % 2 == 1
+
+    return contains
+
+
 @dataclass
 class ViewerWindow:
     x: float
@@ -52,6 +93,7 @@ class ViewerWindow:
     rows: int
     thumbnail: bool = False
     remaining_hatch_strokes: int = 65_536
+    pixel_scale: XY = (1.0, 1.0)
 
     @classmethod
     def fit(cls, size: tuple[int, int], w: float, h: float) -> ViewerWindow:
@@ -71,17 +113,50 @@ class ViewerWindow:
 
     @classmethod
     def preview(
-        cls, size: tuple[int, int], left: float, top: float, w: float, h: float
+        cls,
+        size: tuple[int, int],
+        left: float,
+        top: float,
+        w: float,
+        h: float,
+        *,
+        centres: bool = False,
     ) -> ViewerWindow:
         """Map paper positions to the saved thumbnail's centred SVG viewBox."""
         cols, rows = size
         zoom = min(cols / w, rows / h)
         x = cols / 2 - (left + w / 2) * zoom
         y = rows / 2 + (top - h / 2) * zoom
-        return cls(x, y, zoom, cols, rows, thumbnail=True)
+        # The KOSDIC 1.1 converter maps both ends of the saved rectangle
+        # to pixel centres. Do not stretch a letterboxed preview to fit.
+        scale = (1.0, 1.0)
+        if centres and min(size) >= 32 and max(cols - w * zoom, rows - h * zoom) <= 1.5:
+            scale = ((cols - 1) / (w * zoom), (rows - 1) / (h * zoom))
+        return cls(x, y, zoom, cols, rows, thumbnail=True, pixel_scale=scale)
 
     def transform(self) -> str:
         return f"translate({_n(self.x)} {_n(self.y)}) scale({_n(self.zoom)} {_n(-self.zoom)})"
+
+    def pixel_transform(self) -> str:
+        """Map paper coordinates to the inset grid without rounding a curve."""
+        sx, sy = self.pixel_scale
+        mx = (self.cols / 2 - self.x) / self.zoom
+        my = (self.y - self.rows / 2) / self.zoom
+        return f"matrix({_n(sx)} 0 0 {_n(sy)} {_n(mx * (1 - sx))} {_n(my * (1 - sy))})"
+
+    def _hatch_snap(self, p: XY) -> XY:
+        if self.pixel_scale == (1.0, 1.0):
+            return self.snap(p)
+        cx, cy = self.cols / 2, self.rows / 2
+        sx, sy = self.pixel_scale
+        # Select the saved device pixel, then place the resulting stroke
+        # in the standard, uniformly scaled SVG viewBox.
+        u = cx + (self.x + p[0] * self.zoom - cx) * sx
+        v = cy + (self.y - p[1] * self.zoom - cy) * sy
+        return (
+            (math.floor(u) + 0.5 - self.x) / self.zoom,
+            (self.y - math.floor(v) - 0.5) / self.zoom,
+        )
 
     def snap(self, p: XY) -> XY:
         """Snap the endpoints of a hairline to device pixel centres."""
@@ -107,7 +182,10 @@ class ViewerWindow:
         )
 
     def hatch(
-        self, line: HatchLine, bounds: tuple[float, float, float, float] | None
+        self,
+        line: HatchLine,
+        bounds: tuple[float, float, float, float] | None,
+        contains: Callable[[XY], bool] | None = None,
     ) -> str | None:
         """Expand sparse hatches on the device grid, with a per-sheet budget.
 
@@ -154,8 +232,8 @@ class ViewerWindow:
             center = c * (cx - x) + s * (cy - y)
             first, last = center - along, center + along
             if not dashes:
-                p = self.snap((x + c * first, y + s * first))
-                q = self.snap((x + c * last, y + s * last))
+                p = self._hatch_snap((x + c * first, y + s * first))
+                q = self._hatch_snap((x + c * last, y + s * last))
                 paths.append(f"M{_xy(p)}L{_xy(q)}")
                 continue
             if abs(first / period) > 2**52:
@@ -165,18 +243,25 @@ class ViewerWindow:
                 for length, gap in zip(dashes[::2], dashes[1::2]):
                     end = pos + abs(length)
                     if end >= first and pos <= last:
-                        p = self.snap((x + c * pos, y + s * pos))
-                        q = self.snap((x + c * end, y + s * end))
-                        if p != q:
+                        start = x + c * pos, y + s * pos
+                        dot = abs(length) * self.zoom < (
+                            DOT_LIMIT if self.thumbnail else 0.05
+                        )
+                        if dot and contains and not contains(start):
+                            pos = end + abs(gap)
+                            continue
+                        p = self._hatch_snap(start)
+                        q = self._hatch_snap((x + c * end, y + s * end))
+                        if dot and (self.thumbnail or p == q):
+                            # A subpixel dot can straddle a pixel boundary.
+                            # Colour both occupied pixels fully. A stroke
+                            # between their centres would halve the opacity.
+                            for u, v in (p,) if p == q else (p, q):
+                                paths.append(
+                                    f"M{_xy((u - 0.5 / self.zoom, v))}h{_n(1 / self.zoom)}"
+                                )
+                        elif p != q:
                             paths.append(f"M{_xy(p)}L{_xy(q)}")
-                        elif abs(length) * self.zoom < (
-                            0.125 if self.thumbnail else 0.05
-                        ):
-                            # An explicit dot is visible even when both ends
-                            # map to one pixel. A collapsed dash is not.
-                            paths.append(
-                                f"M{_xy((p[0] - 0.5 / self.zoom, p[1]))}h{_n(1 / self.zoom)}"
-                            )
                     pos = end + abs(gap)
         return "".join(paths)
 

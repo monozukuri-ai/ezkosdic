@@ -1,5 +1,6 @@
 """A KOSCAD !DP viewing rectangle is not a replacement for the paper size."""
 
+import math
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -382,3 +383,165 @@ def test_numbered_balloon_values_only(label, attribute, drafting):
     spans = ET.fromstring(doc.to_svg(preview_window=True)).findall(".//{*}tspan")
     width = 100 * 20 / 21 if drafting else 66.66
     assert [float(t.get("x")) for t in spans] == pytest.approx([-width / 2, width / 2])
+
+
+@pytest.mark.parametrize("radius, repeats", [(20, 6), (40, 13)])
+def test_thumbnail_closes_the_dash_pattern_at_the_circle_seam(radius, repeats):
+    doc = preview_pen(
+        f"#100=CIRCLE('',#3,{radius}.);\n#101=STYLED_ITEM('Edges',(#35),#100);",
+        (14.0, 6.0),
+    )
+    edge = preview_edge(doc)
+    dash, gap = map(float, edge.get("stroke-dasharray").split())
+    assert (dash + gap) * repeats == pytest.approx(2 * math.pi * radius)
+    assert dash / gap == pytest.approx(14 / 6)
+    assert edge.get("stroke-dashoffset") is None
+    assert 'stroke-dasharray="14 6"' in doc.to_svg()
+    assert 'stroke-dasharray="14 6"' in kos.loads(doc.stp_bytes, preview=False).to_svg(
+        preview_window=True
+    )
+
+
+@pytest.mark.parametrize("sweep,sense", [(2.6, ".T."), (-2.6, ".F.")])
+def test_thumbnail_open_arc_centres_its_end_dashes(sweep, sense):
+    body = f"""
+#100=TRIMMED_CURVE('',#103,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({sweep})),{sense},.PARAMETER.);
+#101=STYLED_ITEM('Edges',(#35),#100);
+#103=CIRCLE('',#3,10.);
+"""
+    doc = preview_pen(body, (12.0, 8.0))
+    edge = preview_edge(doc)
+    assert edge.get("stroke-dasharray") == "12 8"
+    assert float(edge.get("stroke-dashoffset")) == pytest.approx(3)
+    assert "stroke-dashoffset" not in doc.to_svg()
+
+
+@pytest.mark.parametrize(
+    "style,label,attr,step,anchor",
+    [
+        ("TXT-T", "AB", False, 66.66, 1 / 0.75),
+        ("TXT-T", "AB", True, 66.66, 1.0),
+        ("SIGNTXT", "도로12m", True, 88.88, 0.75),
+        ("HS", "HVAC", False, 66.66, 1.375),
+    ],
+)
+def test_legacy_labels_separate_advance_and_alignment(style, label, attr, step, anchor):
+    doc = compressed_symbol(label, style, attribute=attr)
+    el = ET.fromstring(doc.to_svg(preview_window=True)).find(".//{*}text")
+    assert "".join(el.itertext()) == label
+    columns = [1 if c.isascii() else 2 for c in label]
+    left = -sum(columns) * anchor / 2
+    for span, n in zip(el.findall("{*}tspan"), columns, strict=True):
+        assert float(span.get("x")) == pytest.approx((left + n / 2) * step)
+        left += n
+    assert next(doc.to_drawing().of_kind("text")).geometry.width_factor == 0.75
+
+
+def test_compact_fields_measure_the_tag_and_leave_table_numbers_alone():
+    def spans(value, extent, tag="CODE", style="WGTXT"):
+        raw = (
+            symbol(value, width=2, style=style)
+            .replace(b"WITH_EXTENT('','", f"WITH_EXTENT('{tag};Value;T;F','".encode())
+            .replace(b"'Edges;T'", b"'Edges;T;Attribute_text_string'")
+        )
+        raw = raw.replace(b"EXTENT('',8.0,", f"EXTENT('',{extent},".encode())
+        root = ET.fromstring(kos.loads(raw).to_svg(preview_window=True))
+        return [float(t.get("x")) for t in root.findall(".//{*}tspan")]
+
+    assert spans("IA0", 5.333) == pytest.approx([-83.325, -33.33, 33.33])
+    assert spans("IA0", 7.0) == pytest.approx([u * 100 / 21 for u in (-20, -5, 15)])
+    assert spans("0.0", 5.333) == pytest.approx([u * 100 / 21 for u in (-15, 0, 15)])
+    assert spans("00", 7.0, style="WMTXT") == pytest.approx([-1000 / 21, 1000 / 21])
+    assert spans("BM 0", 5.333, tag="BM번호") == pytest.approx(
+        [u * 100 / 21 for u in (-30, -9, 10.5, 30)]
+    )
+
+
+@pytest.mark.parametrize(
+    "app,version,full",
+    [
+        ("AutoCAD", "R15(2002)", True),
+        ("AutoCAD", "R16(2004,2006)", False),
+        ("Other", "R15(2002)", False),
+    ],
+)
+def test_compressed_place_names_follow_the_drawing_index(app, version, full):
+    d = compressed_symbol("가나다", "SIGNTXT", attribute=True)
+    index = f"""!Drawing_Index_Information();
+!DI('도면작성소프트웨어명','{app}','1','');
+!DI('도면작성소프트웨어버전','{version}','1','');
+""".encode()
+    doc = kos.loads(d.stp_bytes.replace(b"ENDSEC;", index + b"ENDSEC;", 1))
+    text = ET.fromstring(doc.to_svg(preview_window=True)).find(".//{*}text")
+    spans = text.findall("{*}tspan")
+    if full:
+        assert [float(t.get("x")) for t in spans] == pytest.approx(
+            [-111.1, 66.66, 244.42]
+        )
+    else:
+        assert not spans
+        assert text.text == "가나다"
+    assert doc.to_svg() == d.to_svg()
+
+
+def test_fixed_pitch_letter_uses_its_cell_even_when_extent_is_narrow():
+    def live(letter, **kwargs):
+        data = symbol(letter).replace(b"EXTENT('',8.0,", b"EXTENT('',1.2,")
+        return ET.fromstring(kos.loads(data).to_svg(**kwargs)).find(".//{*}text")
+
+    label = live("M", preview_window=True)
+    assert label.text == "M"
+    assert label.get("textLength") == "69.993"
+    assert live("M").get("textLength") is None
+    assert live("I", preview_window=True).get("textLength") is None
+    assert (
+        live("M", preview_window=True, font_map={"*": "Face"}).get("textLength") is None
+    )
+
+
+@pytest.mark.parametrize("sign", ["+", "±"])
+def test_survey_level_attribute_measures_value_including_math_sign(sign):
+    value = f"WL ({sign}) 0.00"
+    raw = (
+        symbol(value, font="Dotum.ttf", style="WGTXT")
+        .replace(b"WITH_EXTENT('','", b"WITH_EXTENT('LEVEL;Value;T;F','")
+        .replace(b"'Edges;T'", b"'Edges;T;Attribute_text_string'")
+    )
+    doc = kos.loads(raw)
+    root = ET.fromstring(doc.to_svg(preview_window=True))
+    live = root.find(".//{*}text")
+    assert live.text == value
+    assert float(live.get("textLength")) == pytest.approx(69.993 * len(value))
+    assert live.get("lengthAdjust") == "spacingAndGlyphs"
+    assert live.get("letter-spacing") is None
+    assert next(doc.to_paper().of_kind("text")).geometry.attribute.tag == "LEVEL"
+    original = ET.fromstring(doc.to_svg()).find(".//{*}text")
+    assert original.get("textLength") != live.get("textLength")
+
+
+@pytest.mark.parametrize("side,anchor", [("left", 0.0), ("right", 1.0)])
+@pytest.mark.parametrize(
+    "version,offset", [("R15(2002)", True), ("R16(2004,2006)", False)]
+)
+def test_survey_syllables_use_the_local_baseline(side, anchor, version, offset):
+    raw = (
+        symbol("토지", style="WGTXT")
+        .replace(b"middleline centre", f"baseline {side}".encode())
+        .replace(b"WITH_EXTENT('','", b"WITH_EXTENT('NAME;Value;T;F','")
+        .replace(b"'Edges;T'", b"'Edges;T;Attribute_text_string'")
+    )
+    info = f"""!Drawing_Index_Information();
+!DI('도면작성소프트웨어명','AutoCAD','1','');
+!DI('도면작성소프트웨어버전','{version}','2','');
+""".encode()
+    doc = kos.loads(raw.replace(b"ENDSEC;", info + b"ENDSEC;", 1))
+    svg = ET.fromstring(doc.to_svg(preview_window=True))
+    node = svg.find(".//{*}text")
+    assert node.get("transform").startswith("matrix(")
+    assert "".join(node.itertext()) == "토지"
+    first = -anchor * 8 / 3 + ((anchor - 0.5) / 2 if offset else 0)
+    assert [float(t.get("x")) for t in node] == pytest.approx(
+        [100 * (first + 2 / 3), 100 * (first + 2)]
+    )
+    assert ("cap-height 0.92" if offset else "cap-height 0.98") in node.get("style")
+    assert doc.to_svg() == kos.loads(raw).to_svg()

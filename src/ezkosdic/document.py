@@ -264,6 +264,7 @@ class Document:
         viewer_size: tuple[int, int] | None = None,
         viewer_font: ViewerFont | None = None,
         preview_window: bool = False,
+        preview_fit: bool = False,
     ) -> str:
         """Render one sheet with live text or optional KOSDIC SHX strokes.
 
@@ -278,6 +279,8 @@ class Document:
         (path, zero-based face index) pair for a font collection.
         preview_window uses the KOSCAD !DP rectangle and the thumbnail
         dimensions if available. It is independent of the bitmap content.
+        preview_fit implies preview_window and uses an available thumbnail
+        to estimate display parameters for vector output (preview extra).
         """
         from ._svg import render
 
@@ -298,7 +301,8 @@ class Document:
             viewer_text=viewer_text,
             viewer_size=viewer_size,
             viewer_font=viewer_font,
-            preview_window=preview_window,
+            preview_window=preview_window or preview_fit,
+            preview_png=self.preview_png() if preview_fit else None,
         )
 
     def write_svg(
@@ -314,6 +318,7 @@ class Document:
         viewer_size: tuple[int, int] | None = None,
         viewer_font: ViewerFont | None = None,
         preview_window: bool = False,
+        preview_fit: bool = False,
     ) -> None:
         """Write a stand-alone UTF-8 sheet preview."""
         if shx_fonts:
@@ -334,6 +339,7 @@ class Document:
             viewer_size=viewer_size,
             viewer_font=viewer_font,
             preview_window=preview_window,
+            preview_fit=preview_fit,
         )
         Path(path).write_text(source, encoding="utf-8")
 

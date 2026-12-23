@@ -6,6 +6,7 @@ import math
 import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from os import PathLike
 from pathlib import Path
 from typing import Any, TypeAlias
@@ -62,6 +63,21 @@ class Glyph:
     path: str
     advance: float
     ink_end: float
+    samples: tuple[tuple[float, float], ...] = ()
+
+
+def _samples(path: Any, height: int) -> tuple[tuple[float, float], ...]:
+    """Sample the centreline before applying a preview label's placement."""
+    result: list[tuple[float, float]] = []
+    for part in path.sub_paths():
+        for a, b in pairwise(part.approximate(segments=8)):
+            steps = min(128, max(1, math.ceil(a.distance(b) * 32 / height)))
+            if len(result) + steps > 512:
+                return ()
+            for j in range(steps):
+                point = a.lerp(b, (j + 0.5) / steps)
+                result.append((point.x / height, point.y / height))
+    return tuple(result)
 
 
 def _glyph(
@@ -71,6 +87,7 @@ def _glyph(
     stacked: bool,
     screen: bool = False,
     xscale: float = 1.0,
+    sample: bool = False,
 ) -> Glyph | None:
     from ezdxf.fonts import shapefile
     from ezdxf.math import Matrix44
@@ -136,13 +153,14 @@ def _glyph(
             path.append(f"Q{xy(cmd.ctrl)} {xy(cmd.end)}")
         elif isinstance(cmd, Curve4To):
             path.append(f"C{xy(cmd.ctrl1)} {xy(cmd.ctrl2)} {xy(cmd.end)}")
-    return Glyph("".join(path), advance, ink_end / height)
+    points = _samples(ink, height) if sample else ()
+    return Glyph("".join(path), advance, ink_end / height, points)
 
 
 class StrokeFonts:
     """Load at most one Latin SHX and one Korean BIGFONT for a single output."""
 
-    def __init__(self, files: ShxFonts, *, screen: bool = False):
+    def __init__(self, files: ShxFonts, *, screen: bool = False, sample: bool = False):
         try:
             from ezdxf.fonts import shapefile
         except ImportError as exc:
@@ -150,6 +168,7 @@ class StrokeFonts:
         self._latin: dict[int, Sequence[int]] = {}
         self._korean: dict[int, bytes] = {}
         self._screen = screen
+        self._sample_budget = 512 if sample else 0
         self._cache: dict[tuple[str, float, bool, float], Glyph | None] = {}
         for filename in _paths(files):
             with Path(filename).open("rb") as f:
@@ -185,6 +204,11 @@ class StrokeFonts:
     ) -> Glyph | None:
         from ezdxf.fonts import shapefile
 
+        # Sampling is optional, including when a large sheet exhausts the
+        # thumbnail's registration budget. Scaled definitions only need ink.
+        sample = self._sample_budget > 0 and not stacked and not shear and xscale == 1
+        if sample:
+            self._sample_budget -= 1
         if char.isascii() and ord(char) in self._latin:
             return _glyph(
                 self._latin[ord(char)],
@@ -193,6 +217,7 @@ class StrokeFonts:
                 stacked,
                 self._screen,
                 xscale,
+                sample,
             )
         try:
             code = int.from_bytes(char.encode("cp949"), "big")
@@ -201,7 +226,9 @@ class StrokeFonts:
         if code not in self._korean:
             return None
         _, codes = shapefile.parse_shx_data_record(self._korean[code])
-        return _glyph(codes, self._k_height, shear, stacked, self._screen, xscale)
+        return _glyph(
+            codes, self._k_height, shear, stacked, self._screen, xscale, sample
+        )
 
     def get(
         self,

@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import groupby, pairwise
+from typing import TYPE_CHECKING
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from ._fonts import ViewerFont
@@ -16,12 +17,19 @@ from ._preview import preview_box, preview_triangles
 from ._shx import ShxFonts
 from ._svg_common import _n, _safe, _xy
 from ._svg_text import Lettering, draw_text
-from ._svg_viewer import ViewerVisibility, ViewerWindow, hatch_bounds
+from ._svg_viewer import (
+    DOT_LIMIT,
+    ViewerVisibility,
+    ViewerWindow,
+    dot_clip,
+    hatch_bounds,
+)
 from ._svg_width import width_parts
 from .drawing import (
     XY,
     Arc,
     Bezier,
+    Circle,
     Curve,
     Drawing,
     DrawingEntity,
@@ -34,6 +42,9 @@ from .drawing import (
     Segment,
     Text,
 )
+
+if TYPE_CHECKING:
+    from ._preview_fit import PreviewFit
 
 _MM = {"mm": 1.0, "cm": 10.0, "m": 1e3, "km": 1e6, "um": 1e-3}
 
@@ -101,6 +112,38 @@ def _loop(segments: tuple[Segment, ...]) -> str:
     return "".join(_path(s.geometry, i == 0) for i, s in enumerate(segments)) + "Z"
 
 
+def _paired_dot(drawing: Drawing, index: int, arc: Arc, width: float) -> bool:
+    """Two adjacent semicircles with a diameter-wide pen form a solid mark."""
+    if not math.isclose(abs(arc.sweep), math.pi) or not math.isclose(
+        width, 2 * arc.radius, rel_tol=1e-6
+    ):
+        return False
+    here = drawing.entities[index]
+    src = here.source
+    angle = arc.start_angle + arc.sweep / 2
+    for j in (index - 1, index + 1):
+        if not 0 <= j < len(drawing.entities):
+            continue
+        other = drawing.entities[j]
+        curve, link = other.geometry, other.source
+        if (
+            isinstance(curve, Arc)
+            and not link.blanked
+            and link.view_index == src.view_index
+            and link.placement_path == src.placement_path
+            and link.layer == src.layer
+            and link.segment_widths == src.segment_widths
+            and other.style.color == here.style.color
+            and not other.style.dashes
+            and math.isclose(curve.radius, arc.radius)
+            and math.dist(curve.center, arc.center) <= 1e-6 * arc.radius
+            and math.isclose(abs(curve.sweep), math.pi)
+            and math.isclose(math.cos(angle - curve.start_angle - curve.sweep / 2), -1)
+        ):
+            return True
+    return False
+
+
 def _dashes(
     values: tuple[float, ...], width: float, *, geometric: bool = False
 ) -> dict[str, str]:
@@ -119,7 +162,7 @@ def _dashes(
 
 
 def _centered_dashes(length: float, dash: float, gap: float) -> dict[str, str]:
-    """Start and end a straight segment with equally long visible strokes."""
+    """Start and end an open segment with equally long visible strokes."""
     period = dash + gap
     if length < period:
         return {}
@@ -214,6 +257,12 @@ class _Canvas:
     grid: ViewerWindow | None
     screen: bool
     triangles: dict[int, tuple[XY, ...]]
+    fit: PreviewFit | None
+
+    def _pixel_arc(self, attrs: dict[str, str]) -> None:
+        if self.grid and self.grid.pixel_scale != (1.0, 1.0):
+            attrs["shape-rendering"] = "crispEdges"
+            attrs["transform"] = self.grid.pixel_transform()
 
     def _color(self, name: str | None) -> str:
         if self.grid and name and name.lower() == "green":
@@ -283,25 +332,57 @@ class _Canvas:
             path = "M" + "L".join(map(_xy, triangle)) + "Z"
             attrs["data-preview-repair"] = "retraced-triangle"
             attrs["shape-rendering"] = "crispEdges"
+        elif (
+            self.fit
+            and g.solid
+            and len(g.loops) == 1
+            and len(g.loops[0]) == 1
+            and isinstance(curve := g.loops[0][0].geometry, (Circle, Arc))
+            and (chords := self.fit.chords(curve))
+        ):
+            path = _path(chords) + "Z"
+            attrs["data-preview-fit"] = "chords"
+            self._pixel_arc(attrs)
         else:
             path = "".join(_loop(loop) for loop in g.loops)
         attrs["fill-rule"] = "evenodd"
         if g.solid:
             SubElement(group, "path", attrs, d=path, fill=color)
         bounds = hatch_bounds(g) if self.grid and g.pattern_lines else None
+        contains = (
+            dot_clip(g, self.grid.zoom)
+            if self.grid and self.grid.thumbnail and bounds
+            else None
+        )
         mask = None
+        phases = self.fit.hatch_phases(g, bounds) if self.fit else {}
         for j, line in enumerate(g.pattern_lines):
-            if self.grid and (strokes := self.grid.hatch(line, bounds)) is not None:
+            fitted = phases.get(line.id, line)
+            if (
+                self.grid
+                and (strokes := self.grid.hatch(fitted, bounds, contains)) is not None
+            ):
                 if not strokes:
                     continue
                 if mask is None:
                     mask = f"hatch{index}"
                     parent = SubElement(self.defs, "clipPath", id=mask)
                     SubElement(parent, "path", {"clip-rule": "evenodd"}, d=path)
+                marks = attrs.copy()
+                if fitted is not line:
+                    marks["data-preview-fit"] = "phase"
+                if (
+                    self.grid.thumbnail
+                    and line.dashes
+                    and all(
+                        abs(v) * self.grid.zoom < DOT_LIMIT for v in line.dashes[::2]
+                    )
+                ):
+                    marks["shape-rendering"] = "crispEdges"
                 SubElement(
                     group,
                     "path",
-                    attrs,
+                    marks,
                     d=strokes,
                     fill="none",
                     stroke=self._color(line.color),
@@ -394,6 +475,20 @@ class _Canvas:
                         pen = 1.0
                     elif screen:
                         pen = max(pen, self.base_width)
+                    elif (
+                        self.grid
+                        and self.grid.thumbnail
+                        and not s.dashes
+                        and not blanked
+                        and isinstance(g, Arc)
+                        and not part.contour
+                        and g.radius * self.grid.zoom < 1.5
+                        and _paired_dot(self.drawing, index, g, pen)
+                    ):
+                        # With butt caps both halves can fade at the seam.
+                        # Keep the analytic arcs and the two source IDs.
+                        detail["stroke-linecap"] = "round"
+                        pen = max(pen, 1 / self.grid.zoom)
                     self._stroke(
                         group,
                         part.curve,
@@ -410,6 +505,17 @@ class _Canvas:
             if not screen and not dashes and (s.line_width or 0) <= 0:
                 attrs["vector-effect"] = "non-scaling-stroke"
                 width = 1.0
+                if (
+                    self.fit
+                    and not blanked
+                    and isinstance(g, (Circle, Arc))
+                    and (chords := self.fit.chords(g))
+                ):
+                    attrs["data-preview-fit"] = "chords"
+                    self._pixel_arc(attrs)
+                    g = chords
+                elif isinstance(g, Arc) and not blanked:
+                    self._pixel_arc(attrs)
             self._stroke(group, g, attrs, color, width, dashes, blanked)
 
     def _stroke(
@@ -458,6 +564,36 @@ class _Canvas:
         dash_attrs = _dashes(dashes, width, geometric=geometric)
         if self.grid and self.grid.thumbnail:
             if (
+                isinstance(g, (Circle, Arc))
+                and len(dashes) == 2
+                and dashes[0] > 0 > dashes[1]
+                and not blanked
+                and not geometric
+                and (isinstance(g, Circle) or abs(g.sweep) == math.tau)
+            ):
+                # A closed run repeats a whole number of times, with one
+                # gap at the seam. Preserve the original dash/gap ratio.
+                repeats = math.tau * g.radius / (dashes[0] - dashes[1])
+                if math.isfinite(repeats):
+                    count = math.floor(repeats + 0.5)
+                    if count:
+                        factor = repeats / count
+                        dash_attrs["stroke-dasharray"] = " ".join(
+                            _n(abs(d) * factor) for d in dashes
+                        )
+                    else:
+                        dash_attrs = {}
+            elif (
+                isinstance(g, Arc)
+                and len(dashes) == 2
+                and dashes[0] >= -dashes[1] > 0
+                and not blanked
+                and not geometric
+            ):
+                dash_attrs = _centered_dashes(
+                    abs(g.sweep) * g.radius, dashes[0], -dashes[1]
+                )
+            elif (
                 isinstance(g, (Arc, Polyline))
                 and len(dashes) == 2
                 and dashes[1] < 0
@@ -583,6 +719,7 @@ def render(
     viewer_size: tuple[int, int] | None = None,
     viewer_font: ViewerFont | None = None,
     preview_window: bool = False,
+    preview_png: bytes | None = None,
 ) -> str:
     if len(drawing.sheets) != 1 or drawing.space != "paper":
         raise ValueError("Select one sheet for SVG output")
@@ -626,7 +763,15 @@ def render(
         if preview_window and drawing.info.preview_size:
             cols, rows = drawing.info.preview_size
             width, height = str(cols), str(rows)
-            grid = ViewerWindow.preview((cols, rows), left, h - top, vw, vh)
+            centres = drawing.info.version == "1.1" and any(
+                field.record == "!DA"
+                and field.key == "변환소프트웨어명"
+                and field.value == "KOSDIC변환기"
+                for field in drawing.info.metadata
+            )
+            grid = ViewerWindow.preview(
+                (cols, rows), left, h - top, vw, vh, centres=centres
+            )
             preview_pixel = 1 / grid.zoom
         else:
             if preview_window:
@@ -700,15 +845,23 @@ def render(
             e.geometry.text for e in drawing.entities if isinstance(e.geometry, Text)
         )
         outline_font = OutlineFont(viewer_font, texts)
+    fit = None
+    if grid and preview_window and preview_png:
+        from ._preview_fit import PreviewFit
+
+        fit = PreviewFit.from_png(grid, preview_png)
+        if fit:
+            fit.prepare_arcs(drawing)
     lettering = Lettering(
         defs,
-        drawing.info.version,
+        drawing.info,
         font_map,
         shx_fonts,
         viewer_text,
         screen=screen,
         outline_font=outline_font,
         preview_pixel=preview_pixel,
+        fit=fit,
     )
     if shx_fonts or outline_font:
         root.set("xmlns:xlink", "http://www.w3.org/1999/xlink")
@@ -726,7 +879,7 @@ def render(
         return view, overflow
 
     triangles = preview_triangles(drawing) if preview_window else {}
-    canvas = _Canvas(drawing, defs, base_width, lettering, grid, screen, triangles)
+    canvas = _Canvas(drawing, defs, base_width, lettering, grid, screen, triangles, fit)
     visibility = ViewerVisibility(drawing, clip) if screen else None
     index = 0
     for (key, overflow), items in groupby(drawing.entities, group_key):
