@@ -1,0 +1,248 @@
+name: Release
+
+# Manual runs build and verify the bundle. Push v<Cargo version> to publish.
+# For example, v0.1.0-alpha.1 produces 0.1.0a1 on PyPI and a GitHub prerelease.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.93.0"
+  UV_VERSION: "0.13.6"
+  PYTHONUTF8: "1"
+
+jobs:
+  source:
+    name: Check Rust and test the source distribution
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      maturin: ${{ steps.build.outputs.maturin }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Match the tag to Cargo.toml
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected tag v$version, got $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "CARGO_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Check Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets --features python -- -D warnings
+          cargo test --locked
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Build and test the sdist with all extras
+        id: build
+        run: |
+          uv sync --locked --all-extras --no-install-project --python 3.12
+          source .venv/bin/activate
+          ruff check src tests scripts
+          ruff format --check src tests scripts
+          maturin sdist --out dist
+          uv pip install --no-build-isolation --no-deps dist/*.tar.gz
+          uv pip check
+          version=$(python -c 'import os; from packaging.version import Version; print(Version(os.environ["CARGO_VERSION"]))')
+          test "$(ezkosdic --version)" = "$version"
+          python -m pytest -q
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          python -c 'from importlib.metadata import version; print("maturin=" + version("maturin"))' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  wheels:
+    needs: source
+    name: Wheel for ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, python: "3.10" }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, python: "3.14" }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, python: "3.12" }
+          - { os: macos-15, target: aarch64-apple-darwin, python: "3.12" }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, python: "3.12" }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, python: "3.12" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: dist-sdist
+          path: source
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ startsWith(matrix.target, 'aarch64') && 'arm64' || 'x64' }}
+      - name: Build from the tested source archive
+        env:
+          TARGET: ${{ matrix.target }}
+          MATURIN_VERSION: ${{ needs.source.outputs.maturin }}
+        run: |
+          tar -xzf source/*.tar.gz --strip-components=1
+          export RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN-$TARGET"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          python -m pip install "maturin==$MATURIN_VERSION"
+          args=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python -m pip install "ziglang==0.17.1"
+            args+=(--zig --compatibility manylinux2014)
+          fi
+          maturin build --release --locked --strip --target "$TARGET" --interpreter python --out dist "${args[@]}"
+      - name: Test the installed wheel
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          python -m pip install "pytest>=8" "pillow>=10" dist/*.whl
+          python -m pip check
+          test "$(ezkosdic --version | tr -d '\r')" = "$VERSION"
+          python -m pytest -q tests/test_reader.py tests/test_example.py tests/test_cli.py::test_inspect_and_extract
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+          overwrite: true
+
+  bundle:
+    name: Verify the release bundle
+    needs: [source, wheels]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Verify platform coverage, stable ABI and package metadata
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          python -m pip install "twine==7.0.0" "abi3audit==0.0.26"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          prefix = f"ezkosdic-{version}-cp310-abi3-"
+          expected = {Path(f"ezkosdic-{version}.tar.gz")}
+          for platform in (
+              "manylinux*_x86_64", "manylinux*_aarch64",
+              "macosx_*_x86_64", "macosx_*_arm64", "win_amd64", "win_arm64",
+          ):
+              matches = list(Path(".").glob(prefix + platform + ".whl"))
+              if len(matches) != 1:
+                  raise SystemExit(f"Expected one wheel for {platform}, found {matches}")
+              expected.add(matches[0])
+          if set(Path(".").iterdir()) != expected:
+              raise SystemExit("Missing sdist or unexpected files in release bundle")
+          PY
+          abi3audit --strict --verbose ./*.whl
+          python -m twine check --strict ./*.whl ./*.tar.gz
+          sha256sum ./*.whl ./*.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-bundle
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  # Configure PyPI Trusted Publishing for release.yml and the pypi environment.
+  pypi:
+    name: Publish to PyPI
+    needs: bundle
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'monozukuri-ai/ezkosdic'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write # Exchange the GitHub OIDC token for a short-lived PyPI token.
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-bundle
+          path: dist
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Publish verified distributions
+        working-directory: dist
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ ./*.whl ./*.tar.gz
+
+  github-release:
+    name: Create the GitHub release
+    needs: pypi
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'monozukuri-ai/ezkosdic'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # Create the release and upload its assets.
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-bundle
+          path: dist
+      - name: Attach the same distributions and checksums to the tag
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          tag="$GITHUB_REF_NAME"
+          metadata="$RUNNER_TEMP/release.json"
+          assets="$RUNNER_TEMP/assets"
+          mkdir "$assets"
+          if gh release view "$tag" --json isDraft,assets > "$metadata"; then
+            if jq -e '.assets | length > 0' "$metadata" > /dev/null; then
+              gh release download "$tag" --dir "$assets"
+            fi
+            if jq -e '.isDraft == false' "$metadata" > /dev/null; then
+              diff -qr . "$assets"
+              exit 0
+            fi
+            # Resume a draft only when its existing assets match the verified bundle.
+            shopt -s nullglob dotglob
+            for file in "$assets"/*; do cmp "$file" "./${file##*/}"; done
+          else
+            gh release create "$tag" --draft --verify-tag --generate-notes
+          fi
+          missing=()
+          for file in ./*.whl ./*.tar.gz SHA256SUMS; do
+            if [[ ! -f "$assets/$file" ]]; then missing+=("$file"); fi
+          done
+          if (( ${#missing[@]} )); then gh release upload "$tag" "${missing[@]}"; fi
+          flags=(--prerelease=false)
+          if [[ "$tag" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          gh release edit "$tag" --tag "$tag" --verify-tag --draft=false "${flags[@]}"
